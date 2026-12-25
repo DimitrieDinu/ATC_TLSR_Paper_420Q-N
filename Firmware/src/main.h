@@ -14,7 +14,7 @@
 #include "uart.h"
 
 #define LED_BLUE	GPIO_PA7
-#define LED_RED		GPIO_PD2
+#define LED_RED		GPIO_PB4
 #define LED_GREEN	GPIO_PD3
 
 #define RXD 		GPIO_PA0
