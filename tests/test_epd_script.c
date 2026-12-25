@@ -514,7 +514,7 @@ static void test_phase5d_inline_read_same_power_session(void)
         EPD_SCR_OP_SET_PB5, 1, EPD_DIAG_PB5_OP_DRIVE_LOW,
         EPD_SCR_OP_SPI_CMD, 1, 0x41,
         EPD_SCR_OP_SPI_DATA, 1, 0x00,
-        EPD_SCR_OP_SPI_READ, 4, 2, EPD_DIAG_TYPE_DATA, 0x40, EPD_DIAG_READ_CS_SPLIT,
+        EPD_SCR_OP_SPI_READ, 5, 2, EPD_DIAG_TYPE_DATA, 1, 0x40, EPD_DIAG_READ_CS_SPLIT,
         EPD_SCR_OP_END, 0
     };
     uint8_t sid = upload_script(&sctx, &dctx, code, sizeof(code), 1);
@@ -571,14 +571,14 @@ static void test_phase5d_inline_read_rejects_bad_scripts(void)
     reset_mock();
     const uint8_t nested[] = {
         EPD_SCR_OP_CS_BEGIN, 0,
-        EPD_SCR_OP_SPI_READ, 4, 2, 1, 0x40, 1,
+        EPD_SCR_OP_SPI_READ, 5, 2, 1, 1, 0x40, 1,
         EPD_SCR_OP_CS_END, 0, EPD_SCR_OP_END, 0
     };
     uint8_t sid = upload_script(&sctx, &dctx, nested, sizeof(nested), 0);
     uint8_t val[] = {EPD_SCR_CMD_VALIDATE, sid};
     assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 6);
     assert(resp[5] == EPD_SCR_ERR_CS_FORBIDDEN);
-    const uint8_t invalid[] = {EPD_SCR_OP_SPI_READ, 4, 9, 1, 0x40, 1, EPD_SCR_OP_END, 0};
+    const uint8_t invalid[] = {EPD_SCR_OP_SPI_READ, 5, 9, 1, 1, 0x40, 1, EPD_SCR_OP_END, 0};
     sid = upload_script(&sctx, &dctx, invalid, sizeof(invalid), 0);
     val[1] = sid;
     assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 6);
