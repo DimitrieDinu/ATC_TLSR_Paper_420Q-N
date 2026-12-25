@@ -11,6 +11,9 @@
 #define MAX_CAP 256
 
 static uint8_t m_cs, m_dc, m_clk, m_mosi, m_rst, m_busy;
+static uint8_t m_input_mode, m_read_bit_idx;
+static uint32_t m_read_samples, m_read_samples_while_pb5_low;
+static const uint8_t m_read_fixture[] = {0x5A, 0xC3};
 static uint32_t m_tick;
 static uint32_t m_phys_calls;
 static uint32_t m_pb5_low_calls, m_pb5_float_calls, m_rel_seq, m_pb5_float_seq, m_seq;
@@ -25,6 +28,8 @@ static uint8_t m_shreg, m_shbits, m_prev_clk;
 static void reset_mock(void)
 {
     m_cs = 1U; m_dc = 0U; m_clk = 0U; m_mosi = 0U; m_rst = 1U; m_busy = 0U;
+    m_input_mode = 0U; m_read_bit_idx = 0U;
+    m_read_samples = m_read_samples_while_pb5_low = 0U;
     m_tick = 100U;
     m_phys_calls = 0U;
     m_pb5_low_calls = m_pb5_float_calls = m_rel_seq = m_pb5_float_seq = m_seq = 0U;
@@ -40,6 +45,19 @@ static void h_acq(void) { m_phys_calls++; m_cs = 1U; m_rst = 1U; m_clk = 0U; m_p
 static void h_rel(void) { m_phys_calls++; m_rel_seq = ++m_seq; }
 static void h_pb5_low(void) { m_phys_calls++; m_pb5_low_calls++; m_pb5_low = 1U; ++m_seq; }
 static void h_pb5_float(void) { m_phys_calls++; m_pb5_float_calls++; m_pb5_low = 0U; m_pb5_float_seq = ++m_seq; }
+static void h_input(void) { m_phys_calls++; m_input_mode = 1U; }
+static void h_output(uint8_t l) { m_phys_calls++; m_input_mode = 0U; m_mosi = l; }
+static uint8_t h_read_mosi(void)
+{
+    assert(m_input_mode && m_cs == 0U);
+    uint8_t bit = (uint8_t)((m_read_fixture[m_read_bit_idx / 8U] >>
+                             (7U - (m_read_bit_idx % 8U))) & 1U);
+    m_read_bit_idx++;
+    m_read_samples++;
+    if (m_pb5_low) { m_read_samples_while_pb5_low++; }
+    m_phys_calls++;
+    return bit;
+}
 static void h_cs(uint8_t l)
 {
     m_phys_calls++;
@@ -92,6 +110,9 @@ static const epd_diag_hal_t mock_hal = {
     .ticks_per_ms = 1U,
     .set_pb5_floating = h_pb5_float,
     .set_pb5_output_low = h_pb5_low,
+    .set_mosi_input = h_input,
+    .set_mosi_output = h_output,
+    .read_mosi = h_read_mosi,
 };
 
 static uint8_t upload_script(
@@ -478,6 +499,95 @@ static void test_phase5c_pb5_physical_cleanup(void)
     assert(resp[1] == EPD_DIAG_ERR_FORBIDDEN && m_phys_calls == 0U);
 }
 
+
+static void test_phase5d_inline_read_same_power_session(void)
+{
+    epd_script_ctx_t sctx;
+    epd_diag_ctx_t dctx;
+    uint8_t resp[20];
+    epd_script_ctx_init(&sctx);
+    epd_diag_ctx_init(&dctx);
+    reset_mock();
+
+    /* CMD41 DATA00 followed by split-CS CMD40+read while PB5 stays LOW. */
+    const uint8_t code[] = {
+        EPD_SCR_OP_SET_PB5, 1, EPD_DIAG_PB5_OP_DRIVE_LOW,
+        EPD_SCR_OP_SPI_CMD, 1, 0x41,
+        EPD_SCR_OP_SPI_DATA, 1, 0x00,
+        EPD_SCR_OP_SPI_READ, 4, 2, EPD_DIAG_TYPE_DATA, 0x40, EPD_DIAG_READ_CS_SPLIT,
+        EPD_SCR_OP_END, 0
+    };
+    uint8_t sid = upload_script(&sctx, &dctx, code, sizeof(code), 1);
+    uint8_t val[] = {EPD_SCR_CMD_VALIDATE, sid};
+    uint8_t dry[] = {EPD_SCR_CMD_RUN, sid, EPD_SCR_MODE_DRY_RUN};
+    uint8_t arm[] = {EPD_SCR_CMD_RUN, sid, EPD_SCR_MODE_ARM_PHYSICAL};
+    uint8_t phys[] = {EPD_SCR_CMD_RUN, sid, EPD_SCR_MODE_PHYSICAL};
+    uint8_t result[] = {EPD_SCR_CMD_READ_RESULT, sid};
+
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 7);
+    assert(resp[3] == 5U);
+    assert(epd_script_handle_command_with_hal(dry, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    for (uint8_t i = 0; i < 10 && sctx.state != EPD_SCR_STATE_COMPLETED; ++i) {
+        epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
+    }
+    assert(sctx.state == EPD_SCR_STATE_COMPLETED && m_phys_calls == 0U);
+    assert(epd_script_handle_command_with_hal(result, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 8);
+    assert(resp[0] == EPD_SCR_RSP_READ_RESULT && resp[4] == 2U && resp[5] == 3U);
+    assert(resp[6] == 0U && resp[7] == 0U);
+
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 7);
+    assert(epd_script_handle_command_with_hal(arm, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    assert(epd_script_handle_command_with_hal(phys, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    assert(epd_script_handle_command_with_hal(result, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 2);
+    assert(resp[1] == EPD_SCR_ERR_BUSY);
+    for (uint8_t i = 0; i < 16 && sctx.state != EPD_SCR_STATE_COMPLETED; ++i) {
+        epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
+    }
+    assert(sctx.state == EPD_SCR_STATE_COMPLETED);
+    assert(m_read_samples == 16U && m_read_samples_while_pb5_low == 16U);
+    assert(m_pb5_low_calls == 1U && m_pb5_float_calls == 1U && m_pb5_low == 0U);
+    assert(m_input_mode == 0U && m_cs == 1U);
+    assert(dctx.state == EPD_DIAG_STATE_IDLE);
+    assert(epd_script_handle_command_with_hal(result, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 8);
+    assert(resp[0] == EPD_SCR_RSP_READ_RESULT && resp[2] == EPD_SCR_STATE_COMPLETED);
+    assert(resp[3] == EPD_SCR_MODE_PHYSICAL && resp[4] == 2U && resp[5] == 1U);
+    assert(resp[6] == 0x5AU && resp[7] == 0xC3U);
+
+    /* A new BEGIN must invalidate stale physical read values. */
+    const uint8_t noop[] = {EPD_SCR_OP_END, 0};
+    uint8_t next_id = upload_script(&sctx, &dctx, noop, sizeof(noop), 0);
+    uint8_t next_result[] = {EPD_SCR_CMD_READ_RESULT, next_id};
+    assert(epd_script_handle_command_with_hal(next_result, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 6);
+    assert(resp[4] == 0U && resp[5] == 0U);
+}
+
+static void test_phase5d_inline_read_rejects_bad_scripts(void)
+{
+    epd_script_ctx_t sctx;
+    epd_diag_ctx_t dctx;
+    uint8_t resp[20];
+    epd_script_ctx_init(&sctx);
+    epd_diag_ctx_init(&dctx);
+    reset_mock();
+    const uint8_t nested[] = {
+        EPD_SCR_OP_CS_BEGIN, 0,
+        EPD_SCR_OP_SPI_READ, 4, 2, 1, 0x40, 1,
+        EPD_SCR_OP_CS_END, 0, EPD_SCR_OP_END, 0
+    };
+    uint8_t sid = upload_script(&sctx, &dctx, nested, sizeof(nested), 0);
+    uint8_t val[] = {EPD_SCR_CMD_VALIDATE, sid};
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 6);
+    assert(resp[5] == EPD_SCR_ERR_CS_FORBIDDEN);
+    const uint8_t invalid[] = {EPD_SCR_OP_SPI_READ, 4, 9, 1, 0x40, 1, EPD_SCR_OP_END, 0};
+    sid = upload_script(&sctx, &dctx, invalid, sizeof(invalid), 0);
+    val[1] = sid;
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 6);
+    assert(resp[5] == EPD_DIAG_ERR_INVALID_PARAM);
+
+    /* The dry-run and all uploaded-only commands must make no physical reads. */
+    assert(m_read_samples == 0U && m_phys_calls == 0U);
+}
+
 int main(void)
 {
     test_validation_errors();
@@ -486,6 +596,8 @@ int main(void)
     test_abort_only_while_active();
     test_phase5c_pb5_validation_and_dry_run();
     test_phase5c_pb5_physical_cleanup();
-    printf("All epd_script Phase 4 + Phase 5C unit tests passed.\n");
+    test_phase5d_inline_read_same_power_session();
+    test_phase5d_inline_read_rejects_bad_scripts();
+    printf("All epd_script Phase 4 + Phase 5C + Phase 5D unit tests passed.\n");
     return 0;
 }
