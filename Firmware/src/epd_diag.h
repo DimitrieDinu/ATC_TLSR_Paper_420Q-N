@@ -1,6 +1,5 @@
 #pragma once
 
-#include <stdbool.h>
 #include <stdint.h>
 
 /* EPD/SPI diagnostic protocol version */
@@ -88,11 +87,11 @@ typedef struct {
 } epd_diag_hal_t;
 
 /* Returns true if opcode is in 0x20..0x26. */
-bool epd_diag_is_command(uint8_t opcode);
+uint8_t epd_diag_is_command(uint8_t opcode);
 
 /* Pure protocol + queue + software SPI engine (host-testable). */
 void epd_diag_ctx_init(epd_diag_ctx_t *ctx);
-bool epd_diag_ctx_is_acquired(const epd_diag_ctx_t *ctx);
+uint8_t epd_diag_ctx_is_acquired(const epd_diag_ctx_t *ctx);
 uint8_t epd_diag_handle_command_with_hal(
     const uint8_t *req,
     uint16_t req_len,
@@ -105,7 +104,7 @@ void epd_diag_force_release_with_hal(epd_diag_ctx_t *ctx, const epd_diag_hal_t *
 
 /* Target-side API (uses Telink 8258 GPIO driver, software SPI mode 0). */
 void epd_diag_init(void);
-bool epd_diag_is_acquired(void);
+uint8_t epd_diag_is_acquired(void);
 uint8_t epd_diag_handle_command(
     const uint8_t *req,
     uint16_t req_len,
