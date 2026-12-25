@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<macro name="420Q-M Phase 5B PB5 Power Probe" icon="PLAY">
+    <set-notification description="Enable notifications on 0x1F1F"
+                      service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+                      characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+                      value="true"/>
+    <sleep description="Wait for CCCD subscription" timeout="200"/>
+
+    <write description="Ping (expect 81 50 4F 4E 47)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="01"
+           type="WRITE_REQUEST"/>
+    <sleep description="Allow PING notification delivery" timeout="300"/>
+
+    <write description="Acquire EPD GPIO diagnostics (expect A1 01 00)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="21"
+           type="WRITE_REQUEST"/>
+    <sleep description="Allow ACQUIRE notification delivery" timeout="300"/>
+
+    <write description="Read BUSY baseline before PB5 power-on (expect A3 00)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="23"
+           type="WRITE_REQUEST"/>
+    <sleep description="Allow baseline BUSY notification delivery" timeout="300"/>
+
+    <write description="Drive PB5 LOW for EPD power-on (expect A8 00 01)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="2801"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait 100 ms for EPD power rail settling" timeout="100"/>
+
+    <write description="Read BUSY after PB5 LOW"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="23"
+           type="WRITE_REQUEST"/>
+    <sleep description="Allow post-power BUSY notification delivery" timeout="300"/>
+
+    <write description="Assert PD4 RESET LOW (expect A4 00 00)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="2400"
+           type="WRITE_REQUEST"/>
+    <sleep description="Hold PD4 RESET LOW for 50 ms" timeout="50"/>
+
+    <write description="Release PD4 RESET HIGH (expect A4 01 00)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="2401"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait 50 ms after RESET HIGH" timeout="50"/>
+
+    <write description="Read BUSY #1 after RESET (A3 01 supports readiness)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="23"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait 100 ms before second BUSY read" timeout="100"/>
+
+    <write description="Read BUSY #2 after RESET"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="23"
+           type="WRITE_REQUEST"/>
+    <sleep description="Allow second BUSY notification delivery" timeout="300"/>
+
+    <write description="Return PB5 to floating input (expect A8 00 00)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="2800"
+           type="WRITE_REQUEST"/>
+    <sleep description="Allow PB5 float notification delivery" timeout="300"/>
+
+    <write description="Release EPD GPIO diagnostics (expect A5 00 00)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="25"
+           type="WRITE_REQUEST"/>
+</macro>
