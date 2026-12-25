@@ -1,0 +1,61 @@
+name: Firmware build (TC32)
+
+on:
+  push:
+    branches:
+      - main
+      - hanshow-420q-ble
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build TLSR firmware
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+
+    defaults:
+      run:
+        shell: bash
+        working-directory: Firmware
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install legacy TC32 compiler dependencies
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends make python3 libc6:i386 libstdc++6:i386 zlib1g:i386
+
+      - name: Make bundled toolchain executable
+        run: |
+          chmod -R u+rx tc32_linux/bin tc32_linux/lib/gcc/tc32-elf
+          ./tc32_linux/bin/tc32-elf-gcc --version
+
+      - name: Compile firmware
+        run: make -j2
+
+      - name: Verify generated outputs
+        run: |
+          test -s ATC_Paper.bin
+          test -s out/ATC_Paper.elf
+          test -s out/ATC_Paper.lst
+          ls -lh ATC_Paper.bin out/ATC_Paper.elf out/ATC_Paper.lst
+          sha256sum ATC_Paper.bin
+
+      - name: Upload compiled firmware (not hardware validated)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tlsr-firmware-${{ github.run_number }}
+          path: |
+            Firmware/ATC_Paper.bin
+            Firmware/out/ATC_Paper.elf
+            Firmware/out/ATC_Paper.lst
+          if-no-files-found: error
+          retention-days: 14
