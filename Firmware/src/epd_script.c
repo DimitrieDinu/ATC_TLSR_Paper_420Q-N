@@ -430,7 +430,7 @@ uint8_t epd_script_handle_command_with_hal(
         resp[8] = (uint8_t)((EPD_SCR_MAX_DELAY_MS >> 8) & 0xFFU);
         resp[9] = (uint8_t)(EPD_SCR_MAX_BUSY_TIMEOUT_MS & 0xFFU);
         resp[10] = (uint8_t)((EPD_SCR_MAX_BUSY_TIMEOUT_MS >> 8) & 0xFFU);
-        resp[11] = (uint8_t)(EPD_SCR_CAP_DRY_RUN | EPD_SCR_CAP_CRC16 | EPD_SCR_CAP_EXPLICIT_ARM);
+        resp[11] = (uint8_t)(EPD_SCR_CAP_DRY_RUN | EPD_SCR_CAP_CRC16 | EPD_SCR_CAP_EXPLICIT_ARM | EPD_SCR_CAP_PB5_SCRIPT);
         return 12U;
     }
 
