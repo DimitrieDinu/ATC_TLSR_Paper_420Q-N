@@ -68,7 +68,7 @@ static uint8_t gpio_diag_error(uint8_t *resp, uint8_t resp_max_len, uint8_t code
     return 2U;
 }
 
-bool gpio_diag_is_command(uint8_t opcode)
+uint8_t gpio_diag_is_command(uint8_t opcode)
 {
     return (opcode >= GPIO_DIAG_CMD_SET_MODE && opcode <= GPIO_DIAG_CMD_CAPS);
 }
