@@ -1,6 +1,5 @@
 #pragma once
 
-#include <stdbool.h>
 #include <stdint.h>
 
 /* GPIO diagnostic protocol version */
@@ -58,7 +57,7 @@ typedef struct {
 } gpio_diag_state_t;
 
 /* Returns true if opcode belongs to the GPIO diagnostic range (0x10..0x13). */
-bool gpio_diag_is_command(uint8_t opcode);
+uint8_t gpio_diag_is_command(uint8_t opcode);
 
 /* Pure protocol + validation handler usable on both target and host tests. */
 uint8_t gpio_diag_handle_command_with_hal(
