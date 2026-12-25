@@ -518,8 +518,8 @@ static void test_phase5a_read_validation_and_conflicts(void)
     assert(epd_diag_handle_command_with_hal(r_short, 1, resp, sizeof(resp), &ctx, &mock_hal) == 2);
     assert(resp[0] == 0xFF && resp[1] == EPD_DIAG_ERR_INVALID_LEN);
 
-    uint8_t r_long[] = {0x27, 1, 1, 0, 0x92, 0x00};
-    assert(epd_diag_handle_command_with_hal(r_long, 6, resp, sizeof(resp), &ctx, &mock_hal) == 2);
+    uint8_t r_long[] = {0x27, 1, 1, 0, 0x92, 0x00, 0x00};
+    assert(epd_diag_handle_command_with_hal(r_long, 7, resp, sizeof(resp), &ctx, &mock_hal) == 2);
     assert(resp[0] == 0xFF && resp[1] == EPD_DIAG_ERR_INVALID_LEN);
 
     /* Zero-length and oversized (9) rejected */
@@ -538,6 +538,11 @@ static void test_phase5a_read_validation_and_conflicts(void)
 
     uint8_t r_bad_mode[] = {0x27, 1, 1, 2};
     assert(epd_diag_handle_command_with_hal(r_bad_mode, 4, resp, sizeof(resp), &ctx, &mock_hal) == 2);
+    assert(resp[0] == 0xFF && resp[1] == EPD_DIAG_ERR_INVALID_PARAM);
+
+    /* Unsupported framing rejected before touching GPIOs. */
+    uint8_t r_bad_frame[] = {0x27, 1, 1, 0, 0x92, 2};
+    assert(epd_diag_handle_command_with_hal(r_bad_frame, 6, resp, sizeof(resp), &ctx, &mock_hal) == 2);
     assert(resp[0] == 0xFF && resp[1] == EPD_DIAG_ERR_INVALID_PARAM);
 
     /* Physical read before acquire rejected */
@@ -592,6 +597,7 @@ static void test_phase5a_read_lengths_and_cmd_then_read(void)
     assert(resp[4] == 0x19U && resp[5] == 0x80U);
     assert(cap_count == 1 && cap_bytes[0] == 0x40U && cap_dc[0] == 0U);
     assert(cs_edges_low == 1U && cs_edges_high == 1U && mock_dc_switches_while_clk_high == 0U);
+    assert(mock_dc == 0U); /* returned to idle after read */
     assert(!mock_mosi_is_input && mock_mosi_in_calls == 1U && mock_mosi_out_calls == 1U);
     assert(mock_cs == 1 && mock_clk == 0 && mock_reset_calls == 0U);
 
@@ -608,7 +614,17 @@ static void test_phase5a_read_lengths_and_cmd_then_read(void)
     assert(cap_count == 1 && cap_bytes[0] == 0x92U && cap_dc[0] == 0U);
     assert(cs_edges_low == 1U && cs_edges_high == 1U && !mock_mosi_is_input && mock_cs == 1);
 
-    /* 4. Valid 8-byte max read */
+    /* 4. Explicit split-CS command/read framing: CS must transition twice. */
+    mock_reset_all();
+    mock_rx_pattern[0] = 0x3CU;
+    uint8_t r_split[] = {0x27, 1, EPD_DIAG_TYPE_DATA, EPD_TX_MODE_PHYSICAL, 0x40U, EPD_DIAG_READ_CS_SPLIT};
+    len = epd_diag_handle_command_with_hal(r_split, 6, resp, sizeof(resp), &ctx, &mock_hal);
+    assert(len == 5 && resp[4] == 0x3CU);
+    assert(cap_count == 1 && cap_bytes[0] == 0x40U && cap_dc[0] == 0U);
+    assert(cs_edges_low == 2U && cs_edges_high == 2U);
+    assert(mock_cs == 1U && mock_clk == 0U && mock_dc == 0U && !mock_mosi_is_input);
+
+    /* 5. Valid 8-byte max read */
     mock_reset_all();
     uint8_t pat8[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
     memcpy(mock_rx_pattern, pat8, 8);
@@ -643,7 +659,16 @@ static void test_phase5a_failure_restores_gpio_and_dry_run(void)
     len = epd_diag_handle_command_with_hal(r_fail, 5, resp, sizeof(resp), &ctx, &mock_hal);
     assert(len == 2 && resp[0] == 0xFF && resp[1] == EPD_DIAG_ERR_READ_FAILED);
     assert(!mock_mosi_is_input && mock_mosi_in_calls == 1U && mock_mosi_out_calls == 1U);
-    assert(mock_cs == 1U && mock_clk == 0U && mock_reset_calls == 0U);
+    assert(mock_cs == 1U && mock_clk == 0U && mock_dc == 0U && mock_reset_calls == 0U);
+
+    /* Split-CS failure also releases pins and never returns partial data. */
+    mock_reset_all();
+    mock_rx_fail_at_bit = 3U;
+    uint8_t r_split_fail[] = {0x27, 2, EPD_DIAG_TYPE_DATA, EPD_TX_MODE_PHYSICAL, 0x40U, EPD_DIAG_READ_CS_SPLIT};
+    len = epd_diag_handle_command_with_hal(r_split_fail, 6, resp, sizeof(resp), &ctx, &mock_hal);
+    assert(len == 2 && resp[0] == 0xFF && resp[1] == EPD_DIAG_ERR_READ_FAILED);
+    assert(cs_edges_low == 2U && cs_edges_high == 2U);
+    assert(!mock_mosi_is_input && mock_cs == 1U && mock_clk == 0U && mock_dc == 0U);
 }
 
 int main(void)
