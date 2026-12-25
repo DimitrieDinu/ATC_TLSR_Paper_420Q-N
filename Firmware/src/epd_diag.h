@@ -2,56 +2,105 @@
 
 #include <stdint.h>
 
-/* EPD/SPI diagnostic protocol version */
-#define EPD_DIAG_VERSION            0x01U
+/* EPD/SPI diagnostic protocol versions */
+#define EPD_DIAG_VERSION              0x01U
+#define EPD_TX_VERSION                0x01U
 
-/* Bounded limits compatible with the 20-byte ATT payload buffer */
-#define EPD_DIAG_MAX_DATA_LEN       17U  /* 20 - 3 header bytes (cmd, type, len) */
-#define EPD_DIAG_MAX_BYTES_PER_TICK 4U   /* Max bytes clocked per main_loop() call */
-#define EPD_DIAG_QUEUE_CAP          4U   /* Max queued CS-framed transactions */
+/* Phase 2 bounded limits (20-byte ATT payload buffer) */
+#define EPD_DIAG_MAX_DATA_LEN         17U  /* 20 - 3 header bytes (cmd, type, len) */
+#define EPD_DIAG_MAX_BYTES_PER_TICK   4U   /* Max bytes clocked per main_loop() call */
+#define EPD_DIAG_QUEUE_CAP            4U   /* Max queued CS-framed transactions */
+
+/* Phase 3 staged transaction limits
+ * RAM budget in retained SRAM: 256 B payload + 16 * 4 B segment table = 320 B
+ * (~1% of TLSR8359/8258 32 KB retention SRAM). */
+#define EPD_TX_BUF_CAP                256U
+#define EPD_TX_MAX_SEGMENTS           16U
+#define EPD_TX_MAX_APPEND             16U  /* 20 - 4 header bytes (cmd, tx_id, type, len) */
+#define EPD_TX_STAGE_TIMEOUT_MS       10000U
+
+/* Software SPI timing limits (half-bit delay in microseconds, Mode 0 MSB-first) */
+#define EPD_SPI_HALF_BIT_DEFAULT_US   5U
+#define EPD_SPI_HALF_BIT_MIN_US       2U
+#define EPD_SPI_HALF_BIT_MAX_US       50U
 
 /* Capability flags */
 #define EPD_DIAG_CAP_SW_SPI_MODE0_MSB 0x01U
 
 /* Transfer types (D/C pin level) */
-#define EPD_DIAG_TYPE_CMD           0U   /* D/C = LOW  */
-#define EPD_DIAG_TYPE_DATA          1U   /* D/C = HIGH */
+#define EPD_DIAG_TYPE_CMD             0U   /* D/C = LOW  */
+#define EPD_DIAG_TYPE_DATA            1U   /* D/C = HIGH */
 
-/* Controller state */
-#define EPD_DIAG_STATE_IDLE         0U
-#define EPD_DIAG_STATE_ACQUIRED     1U
-#define EPD_DIAG_STATE_BUSY         2U
-#define EPD_DIAG_STATE_ERROR        3U
+/* Phase 2 controller state */
+#define EPD_DIAG_STATE_IDLE           0U
+#define EPD_DIAG_STATE_ACQUIRED       1U
+#define EPD_DIAG_STATE_BUSY           2U
+#define EPD_DIAG_STATE_ERROR          3U
 
-/* Request opcodes */
-#define EPD_DIAG_CMD_CAPS           0x20U
-#define EPD_DIAG_CMD_ACQUIRE        0x21U
-#define EPD_DIAG_CMD_QUEUE_SPI      0x22U
-#define EPD_DIAG_CMD_READ_BUSY      0x23U
-#define EPD_DIAG_CMD_SET_RESET      0x24U
-#define EPD_DIAG_CMD_RELEASE        0x25U
-#define EPD_DIAG_CMD_STATUS         0x26U
+/* Phase 3 transaction state */
+#define EPD_TX_STATE_IDLE             0U
+#define EPD_TX_STATE_STAGING          1U
+#define EPD_TX_STATE_ACCEPTED         2U
+#define EPD_TX_STATE_EXECUTING        3U
+#define EPD_TX_STATE_COMPLETED        4U
+#define EPD_TX_STATE_ABORTED          5U
+#define EPD_TX_STATE_ERROR            6U
 
-/* Response opcodes */
-#define EPD_DIAG_RSP_CAPS           0xA0U
-#define EPD_DIAG_RSP_ACQUIRE        0xA1U
-#define EPD_DIAG_RSP_QUEUE_SPI      0xA2U
-#define EPD_DIAG_RSP_READ_BUSY      0xA3U
-#define EPD_DIAG_RSP_SET_RESET      0xA4U
-#define EPD_DIAG_RSP_RELEASE        0xA5U
-#define EPD_DIAG_RSP_STATUS         0xA6U
-#define EPD_DIAG_RSP_ERROR          0xFFU
+/* Phase 2 request opcodes */
+#define EPD_DIAG_CMD_CAPS             0x20U
+#define EPD_DIAG_CMD_ACQUIRE          0x21U
+#define EPD_DIAG_CMD_QUEUE_SPI        0x22U
+#define EPD_DIAG_CMD_READ_BUSY        0x23U
+#define EPD_DIAG_CMD_SET_RESET        0x24U
+#define EPD_DIAG_CMD_RELEASE          0x25U
+#define EPD_DIAG_CMD_STATUS           0x26U
+
+/* Phase 3 request opcodes */
+#define EPD_TX_CMD_CAPS               0x30U
+#define EPD_TX_CMD_BEGIN              0x31U
+#define EPD_TX_CMD_APPEND             0x32U
+#define EPD_TX_CMD_COMMIT             0x33U
+#define EPD_TX_CMD_STATUS             0x34U
+#define EPD_TX_CMD_ABORT              0x35U
+#define EPD_TX_CMD_SET_TIMING         0x36U
+
+/* Phase 2 response opcodes */
+#define EPD_DIAG_RSP_CAPS             0xA0U
+#define EPD_DIAG_RSP_ACQUIRE          0xA1U
+#define EPD_DIAG_RSP_QUEUE_SPI        0xA2U
+#define EPD_DIAG_RSP_READ_BUSY        0xA3U
+#define EPD_DIAG_RSP_SET_RESET        0xA4U
+#define EPD_DIAG_RSP_RELEASE          0xA5U
+#define EPD_DIAG_RSP_STATUS           0xA6U
+
+/* Phase 3 response opcodes */
+#define EPD_TX_RSP_CAPS               0xB0U
+#define EPD_TX_RSP_BEGIN              0xB1U
+#define EPD_TX_RSP_APPEND             0xB2U
+#define EPD_TX_RSP_COMMIT             0xB3U
+#define EPD_TX_RSP_STATUS             0xB4U
+#define EPD_TX_RSP_ABORT              0xB5U
+#define EPD_TX_RSP_SET_TIMING         0xB6U
+
+#define EPD_DIAG_RSP_ERROR            0xFFU
 
 /* Status / error codes (0x00..0x05 shared with gpio_diag.h) */
-#define EPD_DIAG_OK                 0x00U
-#define EPD_DIAG_ERR_INVALID_LEN    0x01U
-#define EPD_DIAG_ERR_INVALID_PIN    0x02U
-#define EPD_DIAG_ERR_FORBIDDEN      0x03U
-#define EPD_DIAG_ERR_INVALID_PARAM  0x04U
-#define EPD_DIAG_ERR_UNKNOWN_CMD    0x05U
-#define EPD_DIAG_ERR_ALREADY_ACQ    0x06U
-#define EPD_DIAG_ERR_NOT_ACQ        0x07U
-#define EPD_DIAG_ERR_QUEUE_FULL     0x08U
+#define EPD_DIAG_OK                   0x00U
+#define EPD_DIAG_ERR_INVALID_LEN      0x01U
+#define EPD_DIAG_ERR_INVALID_PIN      0x02U
+#define EPD_DIAG_ERR_FORBIDDEN        0x03U
+#define EPD_DIAG_ERR_INVALID_PARAM    0x04U
+#define EPD_DIAG_ERR_UNKNOWN_CMD      0x05U
+#define EPD_DIAG_ERR_ALREADY_ACQ      0x06U
+#define EPD_DIAG_ERR_NOT_ACQ          0x07U
+#define EPD_DIAG_ERR_QUEUE_FULL       0x08U
+#define EPD_DIAG_ERR_TX_ACTIVE        0x09U
+#define EPD_DIAG_ERR_TX_BUSY          0x0AU
+#define EPD_DIAG_ERR_TX_BAD_ID        0x0BU
+#define EPD_DIAG_ERR_TX_OVERFLOW      0x0CU
+#define EPD_DIAG_ERR_TX_BAD_STATE     0x0DU
+#define EPD_DIAG_ERR_TX_ABORTED       0x0EU
+#define EPD_DIAG_ERR_TX_TIMEOUT       0x0FU
 
 typedef struct {
     uint8_t job_id;
@@ -61,6 +110,13 @@ typedef struct {
 } epd_diag_job_t;
 
 typedef struct {
+    uint8_t type;
+    uint8_t len;
+    uint16_t offset;
+} epd_tx_seg_t;
+
+typedef struct {
+    /* Phase 2 state */
     uint8_t state;
     uint8_t next_job_id;
     uint8_t last_status;
@@ -71,6 +127,21 @@ typedef struct {
     uint8_t active_started;
     uint8_t active_offset;
     epd_diag_job_t queue[EPD_DIAG_QUEUE_CAP];
+
+    /* Phase 3 transaction state */
+    uint8_t tx_state;
+    uint8_t tx_id;
+    uint8_t tx_next_id;
+    uint8_t tx_last_status;
+    uint8_t tx_seg_count;
+    uint8_t tx_cur_seg;
+    uint8_t tx_seg_offset;
+    uint8_t spi_half_bit_us;
+    uint16_t tx_total_bytes;
+    uint16_t tx_done_bytes;
+    uint32_t tx_last_tick;
+    epd_tx_seg_t tx_segs[EPD_TX_MAX_SEGMENTS];
+    uint8_t tx_buf[EPD_TX_BUF_CAP];
 } epd_diag_ctx_t;
 
 /* Hardware abstraction for software SPI + control lines (enables host tests). */
@@ -84,14 +155,18 @@ typedef struct {
     void (*set_reset)(uint8_t level);
     uint8_t (*read_busy)(void);
     void (*delay_half_bit)(void);
+    void (*delay_half_bit_us)(uint8_t us);
+    uint32_t (*get_tick)(void);
+    uint32_t ticks_per_ms;
 } epd_diag_hal_t;
 
-/* Returns true if opcode is in 0x20..0x26. */
+/* Returns 1 if opcode is in 0x20..0x26 or 0x30..0x36. */
 uint8_t epd_diag_is_command(uint8_t opcode);
 
-/* Pure protocol + queue + software SPI engine (host-testable). */
+/* Pure protocol + queue + transaction + software SPI engine (host-testable). */
 void epd_diag_ctx_init(epd_diag_ctx_t *ctx);
 uint8_t epd_diag_ctx_is_acquired(const epd_diag_ctx_t *ctx);
+uint8_t epd_diag_ctx_tx_is_active(const epd_diag_ctx_t *ctx);
 uint8_t epd_diag_handle_command_with_hal(
     const uint8_t *req,
     uint16_t req_len,

@@ -205,11 +205,12 @@ _attribute_ram_code_ void ble_send_battery(uint8_t value)
 }
 
 /*
- * Diagnostic transport, revision 3 (BLE + Phase 1 GPIO + Phase 2 software SPI).
+ * Diagnostic transport, revision 4 (BLE + GPIO + Phase 2 SPI + Phase 3 TX).
  * Write 0x01 to RxTx (UUID 0x1f1f) -> notification [0x81, 'P','O','N','G'].
  * Write [0x02, bytes...] (up to 18 bytes) -> [0x82, same bytes...].
  * Write [0x10..0x13, ...] -> GPIO diagnostic response or [0xff, error_code].
- * Write [0x20..0x26, ...] -> EPD/SPI diagnostic response or [0xff, error_code].
+ * Write [0x20..0x26, ...] -> Phase 2 EPD/SPI response or [0xff, error_code].
+ * Write [0x30..0x36, ...] -> Phase 3 SPI transaction response or [0xff, error_code].
  * Invalid commands -> [0xff, error_code]. Responses require CCC notifications enabled.
  * One pending response at a time; async SPI jobs never overwrite diag_response.
  */
