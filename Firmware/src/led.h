@@ -10,6 +10,7 @@
 #define LED_BLINK_PERIOD_MS  2000U
 #define LED_BLINK_ON_MS      80U
 #define LED_DONE_HOLD_MS     500U
+#define LED_READ_DONE_HOLD_MS 800U
 #define LED_ERROR_HOLD_MS    1000U
 #define LED_DRY_ALT_MS       100U
 #define LED_SCR_FLASH_MS     100U
@@ -20,7 +21,7 @@ typedef struct {
     uint8_t last_event_seq;
     uint8_t last_scr_seq;
     uint8_t done_active;
-    uint8_t done_mode;     /* 0=phys, 1=dry, 2=script completion (both ON) */
+    uint8_t done_mode;     /* 0=phys, 1=dry, 2=script done, 3=script read blink */
     uint8_t error_active;
     uint8_t error_kind;    /* 0=solid red 1000ms, 1=3 red flashes 900ms */
     uint32_t done_start_ms;
