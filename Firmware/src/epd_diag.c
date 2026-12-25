@@ -68,7 +68,7 @@ static void epd_diag_spi_write_byte_msb(uint8_t byte, const epd_diag_hal_t *hal)
     hal->set_clk(0U);
 }
 
-bool epd_diag_is_command(uint8_t opcode)
+uint8_t epd_diag_is_command(uint8_t opcode)
 {
     return (opcode >= EPD_DIAG_CMD_CAPS && opcode <= EPD_DIAG_CMD_STATUS);
 }
@@ -85,7 +85,7 @@ void epd_diag_ctx_init(epd_diag_ctx_t *ctx)
     epd_diag_clear_queue(ctx);
 }
 
-bool epd_diag_ctx_is_acquired(const epd_diag_ctx_t *ctx)
+uint8_t epd_diag_ctx_is_acquired(const epd_diag_ctx_t *ctx)
 {
     if (ctx == 0) {
         return false;
@@ -407,7 +407,7 @@ void epd_diag_init(void)
     epd_diag_ctx_init(&epd_diag_ctx);
 }
 
-bool epd_diag_is_acquired(void)
+uint8_t epd_diag_is_acquired(void)
 {
     return epd_diag_ctx_is_acquired(&epd_diag_ctx);
 }
