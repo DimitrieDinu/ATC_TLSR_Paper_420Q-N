@@ -329,6 +329,9 @@ static void test_abort_only_while_active(void)
     assert(resp[0] == 0xFFU && resp[1] == EPD_DIAG_ERR_TX_BAD_STATE);
     assert(sctx.state == EPD_SCR_STATE_ABORTED);
 
+    /* Explicitly revalidate after abort before starting another run. */
+    assert(epd_script_handle_command_with_hal(validate, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 7);
+    assert(sctx.state == EPD_SCR_STATE_VALIDATED);
     /* Run again and let it complete; then ensure ABORT cannot falsify it. */
     assert(epd_script_handle_command_with_hal(run, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
     epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
