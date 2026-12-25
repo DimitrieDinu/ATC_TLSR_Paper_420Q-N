@@ -8,6 +8,7 @@
 
 /* Phase 2 bounded limits (20-byte ATT payload buffer) */
 #define EPD_DIAG_MAX_DATA_LEN         17U  /* 20 - 3 header bytes (cmd, type, len) */
+#define EPD_DIAG_MAX_READ_LEN         8U   /* Max bytes per 0x27 SPI readback request */
 #define EPD_DIAG_MAX_BYTES_PER_TICK   4U   /* Max bytes clocked per main_loop() call */
 #define EPD_DIAG_QUEUE_CAP            4U   /* Max queued CS-framed transactions */
 
@@ -72,6 +73,7 @@
 #define EPD_DIAG_CMD_SET_RESET        0x24U
 #define EPD_DIAG_CMD_RELEASE          0x25U
 #define EPD_DIAG_CMD_STATUS           0x26U
+#define EPD_DIAG_CMD_READ_SPI         0x27U
 
 /* Phase 3 request opcodes */
 #define EPD_TX_CMD_CAPS               0x30U
@@ -90,6 +92,7 @@
 #define EPD_DIAG_RSP_SET_RESET        0xA4U
 #define EPD_DIAG_RSP_RELEASE          0xA5U
 #define EPD_DIAG_RSP_STATUS           0xA6U
+#define EPD_DIAG_RSP_READ_SPI         0xA7U
 
 /* Phase 3 response opcodes */
 #define EPD_TX_RSP_CAPS               0xB0U
@@ -119,6 +122,7 @@
 #define EPD_DIAG_ERR_TX_BAD_STATE     0x0DU
 #define EPD_DIAG_ERR_TX_ABORTED       0x0EU
 #define EPD_DIAG_ERR_TX_TIMEOUT       0x0FU
+#define EPD_DIAG_ERR_READ_FAILED      0x20U
 
 typedef struct {
     uint8_t job_id;
@@ -191,9 +195,13 @@ typedef struct {
     void (*delay_half_bit_us)(uint8_t us);
     uint32_t (*get_tick)(void);
     uint32_t ticks_per_ms;
+    /* Phase 5A: bidirectional MOSI/SDA (PB6) hooks for software SPI readback. */
+    void (*set_mosi_input)(void);
+    void (*set_mosi_output)(uint8_t level);
+    uint8_t (*read_mosi)(void);
 } epd_diag_hal_t;
 
-/* Returns 1 if opcode is in 0x20..0x26 or 0x30..0x36. */
+/* Returns 1 if opcode is in 0x20..0x27 or 0x30..0x36. */
 uint8_t epd_diag_is_command(uint8_t opcode);
 
 /* Pure protocol + queue + transaction + software SPI engine (host-testable). */
@@ -215,6 +223,17 @@ void epd_diag_force_release_with_hal(epd_diag_ctx_t *ctx, const epd_diag_hal_t *
 /* Shared software SPI single-byte writer (reused by epd_script.c). */
 void epd_diag_spi_write_byte_phys(
     uint8_t byte,
+    const epd_diag_ctx_t *ctx,
+    const epd_diag_hal_t *hal);
+
+/* Shared software SPI bounded read frame (optional cmd byte + 1..8 rx bytes).
+ * Guarantees CLK=0, MOSI restored to output, and CS=HIGH on all exit paths. */
+uint8_t epd_diag_spi_read_frame_phys(
+    uint8_t has_cmd,
+    uint8_t cmd_byte,
+    uint8_t dc,
+    uint8_t rx_len,
+    uint8_t *out_buf,
     const epd_diag_ctx_t *ctx,
     const epd_diag_hal_t *hal);
 

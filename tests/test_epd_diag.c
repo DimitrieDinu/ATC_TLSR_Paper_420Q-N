@@ -28,6 +28,13 @@ static uint32_t mock_reset_calls;
 static uint32_t mock_busy_calls;
 static uint32_t mock_delay_calls;
 static uint32_t mock_dc_switches_while_clk_high;
+static uint32_t mock_mosi_in_calls;
+static uint32_t mock_mosi_out_calls;
+static uint32_t mock_mosi_read_calls;
+static uint8_t mock_mosi_is_input;
+static uint8_t mock_rx_pattern[EPD_DIAG_MAX_READ_LEN];
+static uint8_t mock_rx_bit_pos;
+static uint8_t mock_rx_fail_at_bit; /* 0xFF = disabled */
 
 static uint8_t cap_bytes[MAX_CAPTURE];
 static uint8_t cap_dc[MAX_CAPTURE];
@@ -59,6 +66,13 @@ static void mock_reset_all(void)
     mock_busy_calls = 0U;
     mock_delay_calls = 0U;
     mock_dc_switches_while_clk_high = 0U;
+    mock_mosi_in_calls = 0U;
+    mock_mosi_out_calls = 0U;
+    mock_mosi_read_calls = 0U;
+    mock_mosi_is_input = 0U;
+    mock_rx_bit_pos = 0U;
+    mock_rx_fail_at_bit = 0xFFU;
+    memset(mock_rx_pattern, 0, sizeof(mock_rx_pattern));
     cap_count = 0U;
     shift_reg = 0U;
     shift_bits = 0U;
@@ -75,7 +89,8 @@ static uint32_t mock_total_phys_calls(void)
     return mock_acquire_calls + mock_release_calls +
            mock_cs_calls + mock_dc_calls + mock_clk_calls +
            mock_mosi_calls + mock_reset_calls + mock_busy_calls +
-           mock_delay_calls;
+           mock_delay_calls + mock_mosi_in_calls + mock_mosi_out_calls +
+           mock_mosi_read_calls;
 }
 
 static void m_acquire(void)
@@ -118,6 +133,35 @@ static void m_delay(void)            { mock_delay_calls++; }
 static void m_delay_us(uint8_t us)   { mock_last_delay_us = us; mock_delay_calls++; }
 static uint32_t m_get_tick(void)     { return mock_tick_ms; }
 
+static void m_set_mosi_input(void)
+{
+    mock_mosi_in_calls++;
+    mock_mosi_is_input = 1U;
+}
+
+static void m_set_mosi_output(uint8_t lvl)
+{
+    mock_mosi_out_calls++;
+    mock_mosi_is_input = 0U;
+    mock_mosi = lvl;
+}
+
+static uint8_t m_read_mosi(void)
+{
+    mock_mosi_read_calls++;
+    assert(mock_mosi_is_input == 1U);
+    if (mock_rx_bit_pos == mock_rx_fail_at_bit) {
+        return 0xFFU; /* Inject read error */
+    }
+    uint8_t byte_idx = (uint8_t)(mock_rx_bit_pos / 8U);
+    uint8_t bit_shift = (uint8_t)(7U - (mock_rx_bit_pos % 8U));
+    mock_rx_bit_pos++;
+    if (byte_idx >= EPD_DIAG_MAX_READ_LEN) {
+        return 0U;
+    }
+    return (uint8_t)((mock_rx_pattern[byte_idx] >> bit_shift) & 1U);
+}
+
 static void m_set_clk(uint8_t lvl)
 {
     mock_clk_calls++;
@@ -150,6 +194,9 @@ static const epd_diag_hal_t mock_hal = {
     .delay_half_bit_us = m_delay_us,
     .get_tick = m_get_tick,
     .ticks_per_ms = 1U,
+    .set_mosi_input = m_set_mosi_input,
+    .set_mosi_output = m_set_mosi_output,
+    .read_mosi = m_read_mosi,
 };
 
 /* ==================== Phase 2 regression tests ==================== */
@@ -159,7 +206,8 @@ static void test_phase2_command_range_and_caps(void)
     assert(!epd_diag_is_command(0x1F));
     assert(epd_diag_is_command(0x20));
     assert(epd_diag_is_command(0x26));
-    assert(!epd_diag_is_command(0x27));
+    assert(epd_diag_is_command(0x27));
+    assert(!epd_diag_is_command(0x28));
     assert(epd_diag_is_command(0x30));
     assert(epd_diag_is_command(0x36));
     assert(!epd_diag_is_command(0x37));
@@ -456,6 +504,148 @@ static void test_phase31_dry_run_zero_phys_calls_and_256b(void)
     assert(mock_total_phys_calls() == 0U);
 }
 
+/* ==================== Phase 5A SPI readback tests ==================== */
+
+static void test_phase5a_read_validation_and_conflicts(void)
+{
+    epd_diag_ctx_t ctx;
+    epd_diag_ctx_init(&ctx);
+    mock_reset_all();
+    uint8_t resp[20] = {0};
+
+    /* Malformed lengths: 1 byte, 6 bytes */
+    uint8_t r_short[] = {0x27};
+    assert(epd_diag_handle_command_with_hal(r_short, 1, resp, sizeof(resp), &ctx, &mock_hal) == 2);
+    assert(resp[0] == 0xFF && resp[1] == EPD_DIAG_ERR_INVALID_LEN);
+
+    uint8_t r_long[] = {0x27, 1, 1, 0, 0x92, 0x00};
+    assert(epd_diag_handle_command_with_hal(r_long, 6, resp, sizeof(resp), &ctx, &mock_hal) == 2);
+    assert(resp[0] == 0xFF && resp[1] == EPD_DIAG_ERR_INVALID_LEN);
+
+    /* Zero-length and oversized (9) rejected */
+    uint8_t r_zero[] = {0x27, 0};
+    assert(epd_diag_handle_command_with_hal(r_zero, 2, resp, sizeof(resp), &ctx, &mock_hal) == 2);
+    assert(resp[0] == 0xFF && resp[1] == EPD_DIAG_ERR_INVALID_LEN);
+
+    uint8_t r_over[] = {0x27, 9};
+    assert(epd_diag_handle_command_with_hal(r_over, 2, resp, sizeof(resp), &ctx, &mock_hal) == 2);
+    assert(resp[0] == 0xFF && resp[1] == EPD_DIAG_ERR_INVALID_LEN);
+
+    /* Invalid DC and invalid MODE rejected */
+    uint8_t r_bad_dc[] = {0x27, 1, 2};
+    assert(epd_diag_handle_command_with_hal(r_bad_dc, 3, resp, sizeof(resp), &ctx, &mock_hal) == 2);
+    assert(resp[0] == 0xFF && resp[1] == EPD_DIAG_ERR_INVALID_PARAM);
+
+    uint8_t r_bad_mode[] = {0x27, 1, 1, 2};
+    assert(epd_diag_handle_command_with_hal(r_bad_mode, 4, resp, sizeof(resp), &ctx, &mock_hal) == 2);
+    assert(resp[0] == 0xFF && resp[1] == EPD_DIAG_ERR_INVALID_PARAM);
+
+    /* Physical read before acquire rejected */
+    uint8_t r1[] = {0x27, 1};
+    assert(epd_diag_handle_command_with_hal(r1, 2, resp, sizeof(resp), &ctx, &mock_hal) == 2);
+    assert(resp[0] == 0xFF && resp[1] == EPD_DIAG_ERR_NOT_ACQ);
+
+    /* Ownership conflict during Phase 3 staging */
+    uint8_t begin_dry[] = {0x31, 0x01};
+    assert(epd_diag_handle_command_with_hal(begin_dry, 2, resp, sizeof(resp), &ctx, &mock_hal) == 4);
+    assert(epd_diag_handle_command_with_hal(r1, 2, resp, sizeof(resp), &ctx, &mock_hal) == 2);
+    assert(resp[0] == 0xFF && resp[1] == EPD_DIAG_ERR_TX_BUSY);
+    epd_diag_force_release_with_hal(&ctx, &mock_hal);
+
+    /* Ownership conflict during Phase 2 queued write */
+    uint8_t acq[] = {0x21};
+    assert(epd_diag_handle_command_with_hal(acq, 1, resp, sizeof(resp), &ctx, &mock_hal) == 3);
+    uint8_t q[] = {0x22, EPD_DIAG_TYPE_CMD, 1, 0x40};
+    assert(epd_diag_handle_command_with_hal(q, 4, resp, sizeof(resp), &ctx, &mock_hal) == 4);
+    assert(epd_diag_handle_command_with_hal(r1, 2, resp, sizeof(resp), &ctx, &mock_hal) == 2);
+    assert(resp[0] == 0xFF && resp[1] == EPD_DIAG_ERR_TX_BUSY);
+    assert(mock_mosi_in_calls == 0U && mock_mosi_read_calls == 0U);
+}
+
+static void test_phase5a_read_lengths_and_cmd_then_read(void)
+{
+    epd_diag_ctx_t ctx;
+    epd_diag_ctx_init(&ctx);
+    mock_reset_all();
+    uint8_t resp[20] = {0};
+
+    uint8_t acq[] = {0x21};
+    assert(epd_diag_handle_command_with_hal(acq, 1, resp, sizeof(resp), &ctx, &mock_hal) == 3);
+    mock_reset_calls = 0U;
+
+    /* 1. Valid 1-byte read */
+    mock_rx_pattern[0] = 0xA5U;
+    mock_rx_bit_pos = 0U;
+    uint8_t r1[] = {0x27, 1};
+    uint8_t len = epd_diag_handle_command_with_hal(r1, 2, resp, sizeof(resp), &ctx, &mock_hal);
+    assert(len == 5 && resp[0] == 0xA7 && resp[1] == 0 && resp[2] == 0 && resp[3] == 1);
+    assert(resp[4] == 0xA5U);
+    assert(!mock_mosi_is_input && mock_cs == 1 && mock_clk == 0 && mock_reset_calls == 0U);
+
+    /* 2. Valid 2-byte read (e.g. CMD 0x40 temperature readback) */
+    mock_reset_all();
+    mock_rx_pattern[0] = 0x19U;
+    mock_rx_pattern[1] = 0x80U;
+    uint8_t r2[] = {0x27, 2, EPD_DIAG_TYPE_DATA, EPD_TX_MODE_PHYSICAL, 0x40U};
+    len = epd_diag_handle_command_with_hal(r2, 5, resp, sizeof(resp), &ctx, &mock_hal);
+    assert(len == 6 && resp[0] == 0xA7 && resp[1] == 0 && resp[2] == 0 && resp[3] == 2);
+    assert(resp[4] == 0x19U && resp[5] == 0x80U);
+    assert(cap_count == 1 && cap_bytes[0] == 0x40U && cap_dc[0] == 0U);
+    assert(cs_edges_low == 1U && cs_edges_high == 1U && mock_dc_switches_while_clk_high == 0U);
+    assert(!mock_mosi_is_input && mock_mosi_in_calls == 1U && mock_mosi_out_calls == 1U);
+    assert(mock_cs == 1 && mock_clk == 0 && mock_reset_calls == 0U);
+
+    /* 3. Valid 7-byte read (e.g. CMD 0x92 status probe) */
+    mock_reset_all();
+    mock_rx_pattern[0] = 0x01U; mock_rx_pattern[1] = 0x02U;
+    mock_rx_pattern[2] = 0x03U; mock_rx_pattern[3] = 0xFEU;
+    mock_rx_pattern[4] = 0x00U; mock_rx_pattern[5] = 0xFFU;
+    mock_rx_pattern[6] = 0x5AU;
+    uint8_t r7[] = {0x27, 7, EPD_DIAG_TYPE_DATA, EPD_TX_MODE_PHYSICAL, 0x92U};
+    len = epd_diag_handle_command_with_hal(r7, 5, resp, sizeof(resp), &ctx, &mock_hal);
+    assert(len == 11 && resp[0] == 0xA7 && resp[1] == 0 && resp[2] == 0 && resp[3] == 7);
+    assert(memcmp(&resp[4], mock_rx_pattern, 7) == 0);
+    assert(cap_count == 1 && cap_bytes[0] == 0x92U && cap_dc[0] == 0U);
+    assert(cs_edges_low == 1U && cs_edges_high == 1U && !mock_mosi_is_input && mock_cs == 1);
+
+    /* 4. Valid 8-byte max read */
+    mock_reset_all();
+    uint8_t pat8[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+    memcpy(mock_rx_pattern, pat8, 8);
+    uint8_t r8[] = {0x27, 8};
+    len = epd_diag_handle_command_with_hal(r8, 2, resp, sizeof(resp), &ctx, &mock_hal);
+    assert(len == 12 && resp[0] == 0xA7 && resp[1] == 0 && resp[2] == 0 && resp[3] == 8);
+    assert(memcmp(&resp[4], pat8, 8) == 0);
+    assert(!mock_mosi_is_input && mock_cs == 1 && mock_clk == 0 && mock_reset_calls == 0U);
+}
+
+static void test_phase5a_failure_restores_gpio_and_dry_run(void)
+{
+    epd_diag_ctx_t ctx;
+    epd_diag_ctx_init(&ctx);
+    mock_reset_all();
+    uint8_t resp[20] = {0};
+
+    /* Dry-run mode: zero physical HAL calls, even without acquire */
+    uint8_t r_dry[] = {0x27, 4, EPD_DIAG_TYPE_DATA, EPD_TX_MODE_DRY_RUN, 0x92U};
+    uint8_t len = epd_diag_handle_command_with_hal(r_dry, 5, resp, sizeof(resp), &ctx, &mock_hal);
+    assert(len == 8 && resp[0] == 0xA7 && resp[1] == 0 && resp[2] == 1 && resp[3] == 4);
+    assert(resp[4] == 0 && resp[5] == 0 && resp[6] == 0 && resp[7] == 0);
+    assert(mock_total_phys_calls() == 0U);
+    assert(ctx.dry_cs == 1U && ctx.dry_clk == 0U);
+
+    /* Failure mid-read restores PB6 output, CLK=0, CS=1 and returns no fabricated bytes */
+    uint8_t acq[] = {0x21};
+    assert(epd_diag_handle_command_with_hal(acq, 1, resp, sizeof(resp), &ctx, &mock_hal) == 3);
+    mock_reset_all();
+    mock_rx_fail_at_bit = 10U;
+    uint8_t r_fail[] = {0x27, 3, EPD_DIAG_TYPE_DATA, EPD_TX_MODE_PHYSICAL, 0x40U};
+    len = epd_diag_handle_command_with_hal(r_fail, 5, resp, sizeof(resp), &ctx, &mock_hal);
+    assert(len == 2 && resp[0] == 0xFF && resp[1] == EPD_DIAG_ERR_READ_FAILED);
+    assert(!mock_mosi_is_input && mock_mosi_in_calls == 1U && mock_mosi_out_calls == 1U);
+    assert(mock_cs == 1U && mock_clk == 0U && mock_reset_calls == 0U);
+}
+
 int main(void)
 {
     test_phase2_command_range_and_caps();
@@ -464,6 +654,9 @@ int main(void)
     test_phase3_caps_and_continuous_cs_physical();
     test_phase31_timeout_60s_and_wraparound();
     test_phase31_dry_run_zero_phys_calls_and_256b();
-    printf("All epd_diag Phase 2 + Phase 3 + Phase 3.1 unit tests passed.\n");
+    test_phase5a_read_validation_and_conflicts();
+    test_phase5a_read_lengths_and_cmd_then_read();
+    test_phase5a_failure_restores_gpio_and_dry_run();
+    printf("All epd_diag Phase 2 + Phase 3 + Phase 3.1 + Phase 5A unit tests passed.\n");
     return 0;
 }

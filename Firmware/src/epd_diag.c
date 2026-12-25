@@ -147,6 +147,117 @@ void epd_diag_spi_write_byte_phys(
     epd_diag_spi_write_byte_msb(byte, ctx, hal);
 }
 
+uint8_t epd_diag_spi_read_frame_phys(
+    uint8_t has_cmd,
+    uint8_t cmd_byte,
+    uint8_t dc,
+    uint8_t rx_len,
+    uint8_t *out_buf,
+    const epd_diag_ctx_t *ctx,
+    const epd_diag_hal_t *hal)
+{
+    if (ctx == 0 || hal == 0 || out_buf == 0) {
+        return EPD_DIAG_ERR_INVALID_PARAM;
+    }
+    if (rx_len == 0U || rx_len > EPD_DIAG_MAX_READ_LEN) {
+        return EPD_DIAG_ERR_INVALID_LEN;
+    }
+    if (dc != EPD_DIAG_TYPE_CMD && dc != EPD_DIAG_TYPE_DATA) {
+        return EPD_DIAG_ERR_INVALID_PARAM;
+    }
+    if (hal->set_mosi_input == 0 || hal->set_mosi_output == 0 || hal->read_mosi == 0) {
+        return EPD_DIAG_ERR_FORBIDDEN;
+    }
+
+    uint8_t status = EPD_DIAG_OK;
+    uint8_t cs_is_low = 0U;
+    uint8_t mosi_is_input = 0U;
+
+    hal->set_clk(0U);
+    if (has_cmd) {
+        hal->set_dc(0U);
+        hal->set_cs(0U);
+        cs_is_low = 1U;
+        epd_diag_spi_write_byte_msb(cmd_byte, ctx, hal);
+    }
+
+    hal->set_clk(0U);
+    hal->set_dc(dc ? 1U : 0U);
+    if (!cs_is_low) {
+        hal->set_cs(0U);
+        cs_is_low = 1U;
+    }
+
+    hal->set_mosi_input();
+    mosi_is_input = 1U;
+    epd_diag_delay_half(ctx, hal);
+
+    uint8_t i;
+    for (i = 0U; i < rx_len; ++i) {
+        uint8_t val = 0U;
+        uint8_t bit_idx;
+        for (bit_idx = 0U; bit_idx < 8U; ++bit_idx) {
+            hal->set_clk(0U);
+            epd_diag_delay_half(ctx, hal);
+            hal->set_clk(1U);
+            uint8_t lvl = hal->read_mosi();
+            if (lvl > 1U) {
+                status = EPD_DIAG_ERR_READ_FAILED;
+                break;
+            }
+            val = (uint8_t)((val << 1) | lvl);
+            epd_diag_delay_half(ctx, hal);
+        }
+        if (status != EPD_DIAG_OK) {
+            break;
+        }
+        out_buf[i] = val;
+    }
+
+    /* Unconditional safe restoration on both success and failure paths. */
+    hal->set_clk(0U);
+    if (mosi_is_input) {
+        hal->set_mosi_output(0U);
+    }
+    if (cs_is_low) {
+        hal->set_cs(1U);
+    }
+
+    return status;
+}
+
+static void epd_diag_dry_run_read_frame(
+    epd_diag_ctx_t *ctx,
+    uint8_t has_cmd,
+    uint8_t cmd_byte,
+    uint8_t dc,
+    uint8_t rx_len,
+    uint8_t *out_buf)
+{
+    ctx->dry_clk = 0U;
+    if (has_cmd) {
+        epd_diag_dry_run_set_dc(ctx, 0U);
+        epd_diag_dry_run_set_cs(ctx, 0U);
+        epd_diag_dry_run_write_byte_msb(ctx, cmd_byte);
+    }
+    ctx->dry_clk = 0U;
+    epd_diag_dry_run_set_dc(ctx, dc ? 1U : 0U);
+    if (ctx->dry_cs) {
+        epd_diag_dry_run_set_cs(ctx, 0U);
+    }
+    uint8_t i;
+    for (i = 0U; i < rx_len; ++i) {
+        uint8_t b;
+        for (b = 0U; b < 8U; ++b) {
+            ctx->dry_clk = 0U;
+            ctx->dry_clk = 1U;
+        }
+        out_buf[i] = 0x00U;
+    }
+    ctx->dry_clk = 0U;
+    epd_diag_dry_run_set_cs(ctx, 1U);
+}
+
 static void epd_diag_tx_abort_internal(
     epd_diag_ctx_t *ctx,
     const epd_diag_hal_t *hal,
@@ -174,7 +285,7 @@ static void epd_diag_tx_abort_internal(
 
 uint8_t epd_diag_is_command(uint8_t opcode)
 {
-    if (opcode >= EPD_DIAG_CMD_CAPS && opcode <= EPD_DIAG_CMD_STATUS) {
+    if (opcode >= EPD_DIAG_CMD_CAPS && opcode <= EPD_DIAG_CMD_READ_SPI) {
         return 1U;
     }
     if (opcode >= EPD_TX_CMD_CAPS && opcode <= EPD_TX_CMD_SET_TIMING) {
@@ -438,6 +549,62 @@ uint8_t epd_diag_handle_command_with_hal(
         resp[5] = ctx->completed_jobs;
         resp[6] = ctx->last_status;
         return 7U;
+    }
+
+    case EPD_DIAG_CMD_READ_SPI: {
+        /* Request: 27 RX_LEN [DC [MODE [CMD_BYTE]]] (2..5 bytes).
+         * Response: A7 STATUS MODE RX_LEN DATA[0..RX_LEN-1] (max 12 bytes). */
+        if (req_len < 2U || req_len > 5U) {
+            return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
+        }
+        uint8_t rx_len = req[1];
+        if (rx_len == 0U || rx_len > EPD_DIAG_MAX_READ_LEN) {
+            return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
+        }
+        uint8_t dc = (req_len >= 3U) ? req[2] : EPD_DIAG_TYPE_DATA;
+        if (dc != EPD_DIAG_TYPE_CMD && dc != EPD_DIAG_TYPE_DATA) {
+            return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_PARAM);
+        }
+        uint8_t mode = (req_len >= 4U) ? req[3] : EPD_TX_MODE_PHYSICAL;
+        if (mode != EPD_TX_MODE_PHYSICAL && mode != EPD_TX_MODE_DRY_RUN) {
+            return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_PARAM);
+        }
+        uint8_t has_cmd = (req_len == 5U) ? 1U : 0U;
+        uint8_t cmd_byte = has_cmd ? req[4] : 0U;
+
+        if (epd_diag_ctx_tx_is_active(ctx) ||
+            ctx->state == EPD_DIAG_STATE_BUSY || ctx->queue_count > 0U) {
+            return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_TX_BUSY);
+        }
+        if (resp_max_len < (uint8_t)(4U + rx_len)) {
+            return 0U;
+        }
+
+        uint8_t rx_buf[EPD_DIAG_MAX_READ_LEN];
+        uint8_t i;
+        if (mode == EPD_TX_MODE_DRY_RUN) {
+            epd_diag_dry_run_read_frame(ctx, has_cmd, cmd_byte, dc, rx_len, rx_buf);
+        } else {
+            if (!epd_diag_ctx_is_acquired(ctx)) {
+                return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_NOT_ACQ);
+            }
+            uint8_t err = epd_diag_spi_read_frame_phys(
+                has_cmd, cmd_byte, dc, rx_len, rx_buf, ctx, hal);
+            if (err != EPD_DIAG_OK) {
+                ctx->last_status = err;
+                return epd_diag_error(resp, resp_max_len, err);
+            }
+        }
+
+        ctx->last_status = EPD_DIAG_OK;
+        resp[0] = EPD_DIAG_RSP_READ_SPI;
+        resp[1] = EPD_DIAG_OK;
+        resp[2] = mode;
+        resp[3] = rx_len;
+        for (i = 0U; i < rx_len; ++i) {
+            resp[4U + i] = rx_buf[i];
+        }
+        return (uint8_t)(4U + rx_len);
     }
 
     /* ==================== Phase 3 commands (0x30..0x36) ==================== */
@@ -868,6 +1035,29 @@ static void telink_epd_delay_half_bit(void)          { WaitUs(EPD_SPI_HALF_BIT_D
 static void telink_epd_delay_half_bit_us(uint8_t us) { WaitUs(us); }
 static uint32_t telink_epd_get_tick(void)            { return clock_time(); }
 
+static void telink_epd_set_mosi_input(void)
+{
+    /* Disable output driver first to prevent contention with the EPD. */
+    gpio_set_output_en(Q420_EPD_MOSI, 0);
+    gpio_set_func(Q420_EPD_MOSI, AS_GPIO);
+    gpio_setup_up_down_resistor(Q420_EPD_MOSI, PM_PIN_UP_DOWN_FLOAT);
+    gpio_set_input_en(Q420_EPD_MOSI, 1);
+}
+
+static void telink_epd_set_mosi_output(uint8_t level)
+{
+    /* Preload latch before re-enabling output driver to avoid glitches. */
+    gpio_write(Q420_EPD_MOSI, level ? 1U : 0U);
+    gpio_set_func(Q420_EPD_MOSI, AS_GPIO);
+    gpio_set_input_en(Q420_EPD_MOSI, 1);
+    gpio_set_output_en(Q420_EPD_MOSI, 1);
+}
+
+static uint8_t telink_epd_read_mosi(void)
+{
+    return gpio_read(Q420_EPD_MOSI) ? 1U : 0U;
+}
+
 static const epd_diag_hal_t telink_epd_hal = {
     .acquire_pins_safe = telink_epd_acquire_pins_safe,
     .release_pins_safe = telink_epd_release_pins_safe,
@@ -881,6 +1071,9 @@ static const epd_diag_hal_t telink_epd_hal = {
     .delay_half_bit_us = telink_epd_delay_half_bit_us,
     .get_tick = telink_epd_get_tick,
     .ticks_per_ms = (CLOCK_SYS_CLOCK_HZ / 1000U),
+    .set_mosi_input = telink_epd_set_mosi_input,
+    .set_mosi_output = telink_epd_set_mosi_output,
+    .read_mosi = telink_epd_read_mosi,
 };
 
 void epd_diag_init(void)
@@ -925,6 +1118,7 @@ _attribute_ram_code_ uint8_t epd_diag_handle_command(
         uint8_t op = req[0];
         if (op == EPD_DIAG_CMD_ACQUIRE || op == EPD_DIAG_CMD_QUEUE_SPI ||
             op == EPD_DIAG_CMD_SET_RESET || op == EPD_DIAG_CMD_RELEASE ||
+            op == EPD_DIAG_CMD_READ_SPI ||
             op == EPD_TX_CMD_BEGIN || op == EPD_TX_CMD_APPEND ||
             op == EPD_TX_CMD_COMMIT || op == EPD_TX_CMD_ABORT ||
             op == EPD_TX_CMD_SET_TIMING) {
