@@ -15,8 +15,9 @@
 
 RAM uint8_t ble_connected = 0;
 RAM uint8_t ota_started = 0;
-static void diag_reset_response(void);
+void ble_diag_reset(void);
 extern int diag_notifications_enabled(void);
+extern void diag_reset_subscription(void);
 extern uint8_t my_tempVal[2];
 extern uint8_t my_batVal[1];
 
@@ -61,7 +62,8 @@ _attribute_ram_code_ void ble_disconnect_callback(uint8_t e, uint8_t *p, int n)
 {
 	ble_connected = 0;
 	ota_started = 0;
-	diag_reset_response();
+	ble_diag_reset();
+	diag_reset_subscription();
 	bls_ll_setAdvEnable(1);
 }
 
@@ -101,7 +103,7 @@ _attribute_ram_code_ int RxTxWrite(void *p)
 
 _attribute_ram_code_ void blt_pm_proc(void)
 {
-	bls_pm_setSuspendMask(SUSPEND_ADV | DEEPSLEEP_RETENTION_ADV | SUSPEND_CONN | DEEPSLEEP_RETENTION_CONN);
+	bls_pm_setSuspendMask(SUSPEND_DISABLE);
 }
 
 void init_ble(void)
@@ -206,8 +208,8 @@ _attribute_ram_code_ void ble_send_battery(uint8_t value)
  * Invalid commands -> [0xff]. Responses require CCC notifications enabled.
  * One pending response at a time; no hardware or flash access.
  */
-RAM static uint8_t diag_response[20];
-RAM static uint8_t diag_response_len = 0;
+RAM uint8_t diag_response[20];
+RAM uint8_t diag_response_len = 0;
 
 _attribute_ram_code_ int diag_command_write(void *p)
 {
@@ -247,4 +249,4 @@ void ble_diag_process(void)
     }
 }
 
-static void diag_reset_response(void) { diag_response_len = 0; }
+void ble_diag_reset(void) { diag_response_len = 0; }
