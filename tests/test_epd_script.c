@@ -50,6 +50,9 @@ static void h_output(uint8_t l) { m_phys_calls++; m_input_mode = 0U; m_mosi = l;
 static uint8_t h_read_mosi(void)
 {
     assert(m_input_mode && m_cs == 0U);
+    /* Observations at CLK LOW don't consume fixture bits. */
+    if (!m_clk) { m_phys_calls++; return 0U; }
+    assert(m_read_bit_idx < sizeof(m_read_fixture) * 8U);
     uint8_t bit = (uint8_t)((m_read_fixture[m_read_bit_idx / 8U] >>
                              (7U - (m_read_bit_idx % 8U))) & 1U);
     m_read_bit_idx++;
@@ -523,6 +526,7 @@ static void test_phase5d_inline_read_same_power_session(void)
     uint8_t arm[] = {EPD_SCR_CMD_RUN, sid, EPD_SCR_MODE_ARM_PHYSICAL};
     uint8_t phys[] = {EPD_SCR_CMD_RUN, sid, EPD_SCR_MODE_PHYSICAL};
     uint8_t result[] = {EPD_SCR_CMD_READ_RESULT, sid};
+    uint8_t observe[] = {EPD_SCR_CMD_READ_OBSERVE, sid};
 
     assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 7);
     assert(resp[3] == 5U);
@@ -534,6 +538,8 @@ static void test_phase5d_inline_read_same_power_session(void)
     assert(epd_script_handle_command_with_hal(result, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 8);
     assert(resp[0] == EPD_SCR_RSP_READ_RESULT && resp[4] == 2U && resp[5] == 3U);
     assert(resp[6] == 0U && resp[7] == 0U);
+    assert(epd_script_handle_command_with_hal(observe, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 10);
+    assert(resp[4] == 0U && resp[6] == 0xFFU && resp[7] == 0xFFU);
 
     assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 7);
     assert(epd_script_handle_command_with_hal(arm, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
@@ -552,6 +558,12 @@ static void test_phase5d_inline_read_same_power_session(void)
     assert(resp[0] == EPD_SCR_RSP_READ_RESULT && resp[2] == EPD_SCR_STATE_COMPLETED);
     assert(resp[3] == EPD_SCR_MODE_PHYSICAL && resp[4] == 2U && resp[5] == 1U);
     assert(resp[6] == 0x5AU && resp[7] == 0xC3U);
+    assert(epd_script_handle_command_with_hal(observe, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 10);
+    assert(resp[0] == EPD_SCR_RSP_READ_OBSERVE && resp[4] == 1U);
+    assert(resp[5] == EPD_DIAG_READ_CS_SPLIT && resp[6] == 0U && resp[7] == 0U);
+    assert(resp[8] == 8U); /* 0x5A (4) + 0xC3 (4) high bits */
+    assert(resp[9] > 0U);
+    assert(sctx.led_event == EPD_LED_ACTIVITY_DONE_SCR_READ);
 
     /* A new BEGIN must invalidate stale physical read values. */
     const uint8_t noop[] = {EPD_SCR_OP_END, 0};
