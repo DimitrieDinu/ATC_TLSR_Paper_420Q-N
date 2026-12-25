@@ -20,6 +20,7 @@
 #define EPD_SCR_CAP_CRC16             0x02U
 #define EPD_SCR_CAP_EXPLICIT_ARM      0x04U
 #define EPD_SCR_CAP_PB5_SCRIPT        0x08U
+#define EPD_SCR_CAP_INLINE_READ       0x10U
 
 /* Script status flags (C5 byte 10) */
 #define EPD_SCR_FLAG_BUSY_SIMULATED   0x01U
@@ -36,6 +37,7 @@
 #define EPD_SCR_OP_CS_BEGIN           0x06U
 #define EPD_SCR_OP_CS_END             0x07U
 #define EPD_SCR_OP_SET_PB5            0x08U  /* 0=float, 1=drive LOW; opt-in */
+#define EPD_SCR_OP_SPI_READ           0x09U  /* RX_LEN DC CMD CS_FRAMING */
 #define EPD_SCR_OP_END                0xFFU
 
 /* BLE protocol opcodes (0x40..0x47 / 0xC0..0xC7) */
@@ -47,6 +49,7 @@
 #define EPD_SCR_CMD_STATUS            0x45U
 #define EPD_SCR_CMD_ABORT             0x46U
 #define EPD_SCR_CMD_CLEAR             0x47U
+#define EPD_SCR_CMD_READ_RESULT       0x48U
 
 #define EPD_SCR_RSP_CAPS              0xC0U
 #define EPD_SCR_RSP_BEGIN             0xC1U
@@ -56,6 +59,7 @@
 #define EPD_SCR_RSP_STATUS            0xC5U
 #define EPD_SCR_RSP_ABORT             0xC6U
 #define EPD_SCR_RSP_CLEAR             0xC7U
+#define EPD_SCR_RSP_READ_RESULT       0xC8U
 
 /* Run / action sub-modes for opcode 0x44 */
 #define EPD_SCR_MODE_DRY_RUN          0x00U
@@ -118,6 +122,12 @@ typedef struct {
     uint16_t pc;
     uint16_t err_offset;
     uint16_t spi_bytes_sent;
+
+    /* Phase 5D: bounded read result mailbox, queried after physical cleanup. */
+    uint8_t read_valid;
+    uint8_t read_len;
+    uint8_t read_simulated;
+    uint8_t read_buf[EPD_DIAG_MAX_READ_LEN];
     uint32_t run_start_tick;
     uint32_t wait_start_tick;
     uint32_t wait_timeout_ticks;
