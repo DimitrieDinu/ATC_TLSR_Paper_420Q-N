@@ -1142,7 +1142,10 @@ void epd_script_process_with_hal(
             ctx->pc = (uint16_t)(ctx->pc + 2U);
             ctx->state = EPD_SCR_STATE_COMPLETED;
             ctx->last_err = EPD_DIAG_OK;
-            scr_set_led_event(ctx, EPD_LED_ACTIVITY_DONE_SCR);
+            scr_set_led_event(ctx,
+                (!is_dry && ctx->read_valid)
+                    ? EPD_LED_ACTIVITY_DONE_SCR_READ
+                    : EPD_LED_ACTIVITY_DONE_SCR);
             return;
 
         default:
