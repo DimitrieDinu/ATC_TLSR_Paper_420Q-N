@@ -245,6 +245,20 @@ void epd_diag_spi_write_byte_phys(
     const epd_diag_ctx_t *ctx,
     const epd_diag_hal_t *hal);
 
+/* Optional GPIO-level observations, captured during the actual SPI read, not
+ * additional clocks or additional SPI transactions. */
+typedef struct {
+    uint8_t sda_before_clocks;
+    uint8_t sda_after_clocks;
+    uint8_t ones_count;
+    uint8_t transitions;
+} epd_diag_spi_read_observation_t;
+
+uint8_t epd_diag_spi_read_frame_phys_observed(
+    uint8_t has_cmd, uint8_t cmd_byte, uint8_t dc, uint8_t rx_len,
+    uint8_t framing, uint8_t *out_buf, const epd_diag_ctx_t *ctx,
+    const epd_diag_hal_t *hal, epd_diag_spi_read_observation_t *observation);
+
 /* Shared software SPI bounded read frame (optional cmd byte + 1..8 rx bytes).
  * framing controls command/read CS boundary, and requires a command for split CS.
  * Guarantees CLK=0, CS=HIGH, D/C=LOW, and MOSI restored to output on completion. */
