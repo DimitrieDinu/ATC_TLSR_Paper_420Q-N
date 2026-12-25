@@ -859,6 +859,84 @@ static void test_phase5b_pb5_control_conflicts_and_cleanup(void)
     assert(mock_total_phys_calls() == 0U);
 }
 
+static void test_phase5b_pb5_abort_timeout_repeats_and_edge_cases(void)
+{
+    epd_diag_ctx_t ctx;
+    epd_diag_ctx_init(&ctx);
+    mock_reset_all();
+    uint8_t resp[20] = {0};
+
+    uint8_t acq[] = {0x21};
+    uint8_t pb5_low[] = {0x28, EPD_DIAG_PB5_OP_DRIVE_LOW};
+    uint8_t pb5_flt[] = {0x28, EPD_DIAG_PB5_OP_FLOAT};
+    uint8_t pb5_qry[] = {0x28, EPD_DIAG_PB5_OP_QUERY};
+    uint8_t begin_phys[] = {0x31, EPD_TX_MODE_PHYSICAL};
+    uint8_t begin_dry[] = {0x31, EPD_TX_MODE_DRY_RUN};
+
+    /* Repeated LOW / FLOAT requests keep driver state consistent */
+    assert(epd_diag_handle_command_with_hal(acq, 1, resp, sizeof(resp), &ctx, &mock_hal) == 3);
+    assert(epd_diag_handle_command_with_hal(pb5_low, 2, resp, sizeof(resp), &ctx, &mock_hal) == 3);
+    assert(epd_diag_handle_command_with_hal(pb5_low, 2, resp, sizeof(resp), &ctx, &mock_hal) == 3);
+    assert(resp[0] == 0xA8 && resp[1] == EPD_DIAG_OK && resp[2] == EPD_DIAG_PB5_STATE_DRIVEN_LOW);
+    assert(mock_pb5_low_calls == 2U && mock_pb5_is_low == 1U);
+    assert(epd_diag_handle_command_with_hal(pb5_flt, 2, resp, sizeof(resp), &ctx, &mock_hal) == 3);
+    assert(epd_diag_handle_command_with_hal(pb5_flt, 2, resp, sizeof(resp), &ctx, &mock_hal) == 3);
+    assert(resp[0] == 0xA8 && resp[1] == EPD_DIAG_OK && resp[2] == EPD_DIAG_PB5_STATE_FLOATING);
+    assert(mock_pb5_float_calls == 2U && mock_pb5_is_low == 0U);
+
+    /* Explicit Phase 3 transaction ABORT (0x35) releases SPI pins first, then floats PB5 */
+    mock_reset_all();
+    assert(epd_diag_handle_command_with_hal(pb5_low, 2, resp, sizeof(resp), &ctx, &mock_hal) == 3);
+    assert(epd_diag_handle_command_with_hal(begin_phys, 2, resp, sizeof(resp), &ctx, &mock_hal) == 4);
+    uint8_t tx_id = resp[1];
+    uint8_t abort_tx[] = {0x35, tx_id};
+    assert(epd_diag_handle_command_with_hal(abort_tx, 2, resp, sizeof(resp), &ctx, &mock_hal) == 4);
+    assert(ctx.tx_state == EPD_TX_STATE_ABORTED && ctx.state == EPD_DIAG_STATE_IDLE);
+    assert(mock_pb5_float_calls == 1U && mock_pb5_is_low == 0U);
+    assert(mock_release_last_seq > 0U && mock_pb5_float_last_seq > mock_release_last_seq);
+    assert(epd_diag_handle_command_with_hal(pb5_qry, 2, resp, sizeof(resp), &ctx, &mock_hal) == 3);
+    assert(resp[2] == EPD_DIAG_PB5_STATE_UNKNOWN);
+
+    /* Phase 3 physical staging timeout (60 s) releases SPI pins first, then floats PB5 */
+    mock_reset_all();
+    mock_tick_ms = 500U;
+    assert(epd_diag_handle_command_with_hal(acq, 1, resp, sizeof(resp), &ctx, &mock_hal) == 3);
+    assert(epd_diag_handle_command_with_hal(pb5_low, 2, resp, sizeof(resp), &ctx, &mock_hal) == 3);
+    assert(epd_diag_handle_command_with_hal(begin_phys, 2, resp, sizeof(resp), &ctx, &mock_hal) == 4);
+    mock_tick_ms = 500U + EPD_TX_STAGE_TIMEOUT_MS;
+    epd_diag_process_with_hal(&ctx, &mock_hal);
+    assert(ctx.tx_state == EPD_TX_STATE_ERROR && ctx.tx_last_status == EPD_DIAG_ERR_TX_TIMEOUT);
+    assert(ctx.state == EPD_DIAG_STATE_IDLE);
+    assert(mock_pb5_float_calls == 1U && mock_pb5_is_low == 0U);
+    assert(mock_release_last_seq > 0U && mock_pb5_float_last_seq > mock_release_last_seq);
+
+    /* Disconnect during a dry-run TX started AFTER acquire + PB5 LOW still cleans up PB5 */
+    mock_reset_all();
+    assert(epd_diag_handle_command_with_hal(acq, 1, resp, sizeof(resp), &ctx, &mock_hal) == 3);
+    assert(epd_diag_handle_command_with_hal(pb5_low, 2, resp, sizeof(resp), &ctx, &mock_hal) == 3);
+    assert(epd_diag_handle_command_with_hal(begin_dry, 2, resp, sizeof(resp), &ctx, &mock_hal) == 4);
+    assert(mock_pb5_is_low == 1U && ctx.tx_mode == EPD_TX_MODE_DRY_RUN);
+    epd_diag_force_release_with_hal(&ctx, &mock_hal);
+    assert(ctx.tx_state == EPD_TX_STATE_ABORTED && ctx.state == EPD_DIAG_STATE_IDLE);
+    assert(mock_pb5_float_calls == 1U && mock_pb5_is_low == 0U);
+    assert(mock_release_last_seq > 0U && mock_pb5_float_last_seq > mock_release_last_seq);
+    assert(epd_diag_handle_command_with_hal(pb5_qry, 2, resp, sizeof(resp), &ctx, &mock_hal) == 3);
+    assert(resp[2] == EPD_DIAG_PB5_STATE_UNKNOWN);
+
+    /* Null PB5 HAL callbacks fail with FF 03 and leave pb5_state unchanged */
+    epd_diag_hal_t no_pb5_hal = mock_hal;
+    no_pb5_hal.set_pb5_floating = 0;
+    no_pb5_hal.set_pb5_output_low = 0;
+    mock_reset_all();
+    assert(epd_diag_handle_command_with_hal(acq, 1, resp, sizeof(resp), &ctx, &no_pb5_hal) == 3);
+    assert(epd_diag_handle_command_with_hal(pb5_low, 2, resp, sizeof(resp), &ctx, &no_pb5_hal) == 2);
+    assert(resp[0] == 0xFF && resp[1] == EPD_DIAG_ERR_FORBIDDEN);
+    assert(ctx.pb5_state == EPD_DIAG_PB5_STATE_UNKNOWN);
+    assert(epd_diag_handle_command_with_hal(pb5_flt, 2, resp, sizeof(resp), &ctx, &no_pb5_hal) == 2);
+    assert(resp[0] == 0xFF && resp[1] == EPD_DIAG_ERR_FORBIDDEN);
+    assert(ctx.pb5_state == EPD_DIAG_PB5_STATE_UNKNOWN);
+}
+
 int main(void)
 {
     test_phase2_command_range_and_caps();
@@ -872,6 +950,7 @@ int main(void)
     test_phase5a_failure_restores_gpio_and_dry_run();
     test_phase5b_pb5_startup_validation_and_queries();
     test_phase5b_pb5_control_conflicts_and_cleanup();
+    test_phase5b_pb5_abort_timeout_repeats_and_edge_cases();
     printf("All epd_diag Phase 2 + Phase 3 + Phase 3.1 + Phase 5A + Phase 5B unit tests passed.\n");
     return 0;
 }

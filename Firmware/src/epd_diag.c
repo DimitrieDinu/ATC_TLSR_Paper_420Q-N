@@ -1036,7 +1036,12 @@ void epd_diag_force_release_with_hal(epd_diag_ctx_t *ctx, const epd_diag_hal_t *
     }
     if (epd_diag_ctx_tx_is_active(ctx)) {
         epd_diag_tx_abort_internal(ctx, hal, EPD_TX_STATE_ABORTED, EPD_DIAG_ERR_TX_ABORTED);
-        return;
+        /* Do not return early: a dry-run TX may have been started while physical
+         * pins (and PB5) were already acquired. Fall through to release them. */
+        if (!epd_diag_ctx_is_acquired(ctx)) {
+            ctx->pb5_state = EPD_DIAG_PB5_STATE_UNKNOWN;
+            return;
+        }
     }
     if (epd_diag_ctx_is_acquired(ctx)) {
         /* Deassert CS before floating the output drivers, then float PB5 if driven. */

@@ -88,7 +88,7 @@ All errors use the existing `FF ERROR_CODE` format:
 | `EPD_DIAG_ERR_INVALID_PARAM` | `0x04` | `OP` not in `{0x00, 0x01, 0x02}` |
 | `EPD_DIAG_ERR_NOT_ACQ` | `0x07` | `OP` `00` or `01` issued while diagnostic GPIO context is not acquired |
 | `EPD_DIAG_ERR_TX_BUSY` | `0x0A` | `OP` `00` or `01` issued while a Phase 2 SPI queue job or Phase 3 transaction (physical or dry-run) is active |
-| `EPD_SCR_ERR_BUSY` | `0x16` | `OP` `00` or `01` issued while a Phase 4 script owns the execution resource |
+| `EPD_SCR_ERR_BUSY` | `0x10` | `OP` `00` or `01` issued while a Phase 4 script owns the execution resource |
 
 ---
 
