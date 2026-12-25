@@ -14,3 +14,8 @@ void blt_pm_proc(void);
 int RxTxWrite(void *p);
 int otaWritePre(void *p);
 void ble_set_connection_speed(uint16_t speed);
+
+// BLE diagnostic interface (short, bounded commands).
+int diag_command_write(void *p);
+void ble_diag_process(void);
+void ble_diag_reset(void);
