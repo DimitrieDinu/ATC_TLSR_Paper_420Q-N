@@ -15,6 +15,8 @@
 
 RAM uint8_t ble_connected = 0;
 RAM uint8_t ota_started = 0;
+static void diag_reset_response(void);
+extern int diag_notifications_enabled(void);
 extern uint8_t my_tempVal[2];
 extern uint8_t my_batVal[1];
 
@@ -36,7 +38,7 @@ RAM my_fifo_t blt_txfifo = {
 	blt_txfifo_b,
 };
 
-RAM uint8_t ble_name[] = {11, 0x09, 'E', 'S', 'L', '_', '0', '0', '0', '0', '0', '0'};
+RAM uint8_t ble_name[] = {12, 0x09, '4', '2', '0', 'Q', '_', '0', '0', '0', '0', '0', '0'};
 
 RAM uint8_t advertising_data[] = {
 	/*Description*/ 16, 0x16, 0x1a, 0x18,
@@ -59,7 +61,8 @@ _attribute_ram_code_ void ble_disconnect_callback(uint8_t e, uint8_t *p, int n)
 {
 	ble_connected = 0;
 	ota_started = 0;
-	printf("BLE disconnected\r\n");
+	diag_reset_response();
+	bls_ll_setAdvEnable(1);
 }
 
 _attribute_ram_code_ void user_set_rf_power(uint8_t e, uint8_t *p, int n)
@@ -72,7 +75,7 @@ _attribute_ram_code_ void ble_connect_callback(uint8_t e, uint8_t *p, int n)
 	ble_connected = 1;
 	ota_started = 0;
 	ble_set_connection_speed(200);
-	printf("BLE connected\r\n");
+	// UART is not initialized in the BLE-only build.
 }
 
 _attribute_ram_code_ void ble_set_connection_speed(uint16_t speed)
@@ -109,12 +112,12 @@ void init_ble(void)
 
 	// Set the BLE Name to the last three MACs the first ones are always the same
 	const char *hex_ascii = {"0123456789ABCDEF"};
-	ble_name[6] = hex_ascii[mac_public[2] >> 4];
-	ble_name[7] = hex_ascii[mac_public[2] & 0x0f];
-	ble_name[8] = hex_ascii[mac_public[1] >> 4];
-	ble_name[9] = hex_ascii[mac_public[1] & 0x0f];
-	ble_name[10] = hex_ascii[mac_public[0] >> 4];
-	ble_name[11] = hex_ascii[mac_public[0] & 0x0f];
+	ble_name[7] = hex_ascii[mac_public[2] >> 4];
+	ble_name[8] = hex_ascii[mac_public[2] & 0x0f];
+	ble_name[9] = hex_ascii[mac_public[1] >> 4];
+	ble_name[10] = hex_ascii[mac_public[1] & 0x0f];
+	ble_name[11] = hex_ascii[mac_public[0] >> 4];
+	ble_name[12] = hex_ascii[mac_public[0] & 0x0f];
 
 	advertising_data[4] = mac_public[5];
 	advertising_data[5] = mac_public[4];
@@ -140,6 +143,8 @@ void init_ble(void)
 
 	///////////////////// USER application initialization ///////////////////
 	bls_ll_setScanRspData((uint8_t *)ble_name, sizeof(ble_name));
+	static const uint8_t diag_adv_flags[] = {2, 0x01, 0x06};
+	bls_ll_setAdvData((uint8_t *)diag_adv_flags, sizeof(diag_adv_flags));
 	bls_ll_setAdvParam(ADVERTISING_INTERVAL, ADVERTISING_INTERVAL + 50, ADV_TYPE_CONNECTABLE_UNDIRECTED, OWN_ADDRESS_PUBLIC, 0, NULL, BLT_ENABLE_ADV_ALL, ADV_FP_NONE);
 	bls_ll_setAdvEnable(1);
 	user_set_rf_power(0, 0, 0);
@@ -149,7 +154,7 @@ void init_ble(void)
 
 	///////////////////// Power Management initialization///////////////////
 	blc_ll_initPowerManagement_module();
-	bls_pm_setSuspendMask(SUSPEND_ADV | DEEPSLEEP_RETENTION_ADV | SUSPEND_CONN | DEEPSLEEP_RETENTION_CONN);
+	bls_pm_setSuspendMask(SUSPEND_DISABLE);
 	blc_pm_setDeepsleepRetentionThreshold(95, 95);
 	blc_pm_setDeepsleepRetentionEarlyWakeupTiming(240);
 	blc_pm_setDeepsleepRetentionType(DEEPSLEEP_MODE_RET_SRAM_LOW32K);
@@ -193,3 +198,53 @@ _attribute_ram_code_ void ble_send_battery(uint8_t value)
 	my_batVal[0] = value;
 	bls_att_pushNotifyData(BATT_LEVEL_INPUT_DP_H, (uint8_t *)my_batVal, 1);
 }
+
+/*
+ * Minimal diagnostic transport, revision 1.
+ * Write 0x01 to RxTx (UUID 0x1f1f) -> notification [0x81, 'P','O','N','G'].
+ * Write [0x02, bytes...] (up to 18 bytes) -> [0x82, same bytes...].
+ * Invalid commands -> [0xff]. Responses require CCC notifications enabled.
+ * One pending response at a time; no hardware or flash access.
+ */
+RAM static uint8_t diag_response[20];
+RAM static uint8_t diag_response_len = 0;
+
+_attribute_ram_code_ int diag_command_write(void *p)
+{
+    rf_packet_att_write_t *req = (rf_packet_att_write_t *)p;
+    if (req->l2capLen < 4 || diag_response_len != 0) {
+        return 0;
+    }
+
+    uint16_t len = req->l2capLen - 3;
+    const uint8_t *data = &req->value;
+    if (data[0] == 0x01 && len == 1) {
+        diag_response[0] = 0x81;
+        diag_response[1] = 'P';
+        diag_response[2] = 'O';
+        diag_response[3] = 'N';
+        diag_response[4] = 'G';
+        diag_response_len = 5;
+    } else if (data[0] == 0x02 && len <= 19) {
+        diag_response[0] = 0x82;
+        for (uint16_t i = 1; i < len; ++i) {
+            diag_response[i] = data[i];
+        }
+        diag_response_len = len;
+    } else {
+        diag_response[0] = 0xff;
+        diag_response_len = 1;
+    }
+    return 0;
+}
+
+void ble_diag_process(void)
+{
+    if (diag_response_len && ble_connected && diag_notifications_enabled()) {
+        if (bls_att_pushNotifyData(RxTx_CMD_OUT_DP_H, diag_response, diag_response_len) == 0) {
+            diag_response_len = 0;
+        }
+    }
+}
+
+static void diag_reset_response(void) { diag_response_len = 0; }
