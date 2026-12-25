@@ -19,6 +19,7 @@
 #define EPD_SCR_CAP_DRY_RUN           0x01U
 #define EPD_SCR_CAP_CRC16             0x02U
 #define EPD_SCR_CAP_EXPLICIT_ARM      0x04U
+#define EPD_SCR_CAP_PB5_SCRIPT        0x08U
 
 /* Script status flags (C5 byte 10) */
 #define EPD_SCR_FLAG_BUSY_SIMULATED   0x01U
