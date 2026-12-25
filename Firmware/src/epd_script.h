@@ -34,6 +34,7 @@
 #define EPD_SCR_OP_WAIT_BUSY          0x05U
 #define EPD_SCR_OP_CS_BEGIN           0x06U
 #define EPD_SCR_OP_CS_END             0x07U
+#define EPD_SCR_OP_SET_PB5            0x08U  /* 0=float, 1=drive LOW; opt-in */
 #define EPD_SCR_OP_END                0xFFU
 
 /* BLE protocol opcodes (0x40..0x47 / 0xC0..0xC7) */
@@ -126,6 +127,7 @@ typedef struct {
     uint8_t dry_clk;
     uint8_t dry_mosi;
     uint8_t dry_reset;
+    uint8_t dry_pb5;          /* simulated PB5 state; never touches hardware */
     uint32_t dry_cs_low_edges;
     uint32_t dry_cs_high_edges;
     uint32_t dry_dc_changes;
