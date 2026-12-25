@@ -630,9 +630,21 @@ uint8_t epd_script_handle_command_with_hal(
                 return scr_error(resp, resp_max_len, EPD_SCR_ERR_NOT_ARMED);
             }
             scr_disarm(ctx);
-            /* Preflight PB5 callbacks before granting a physical script the bus. */
-            if (hal->set_pb5_floating == 0 || hal->set_pb5_output_low == 0) {
-                return scr_error(resp, resp_max_len, EPD_DIAG_ERR_FORBIDDEN);
+            /* Legacy scripts remain compatible with HALs without PB5 support.
+             * For PB5 scripts, reject missing callbacks before any GPIO activity. */
+            uint16_t inspect_off = 0U;
+            while (inspect_off < ctx->expected_len) {
+                uint8_t sop = ctx->buf[inspect_off];
+                uint8_t slen = ctx->buf[inspect_off + 1U];
+                if (sop == EPD_SCR_OP_SET_PB5) {
+                    if ((ctx->buf[inspect_off + 2U] == EPD_DIAG_PB5_OP_DRIVE_LOW &&
+                         hal->set_pb5_output_low == 0) ||
+                        (ctx->buf[inspect_off + 2U] == EPD_DIAG_PB5_OP_FLOAT &&
+                         hal->set_pb5_floating == 0) || diag_ctx == 0) {
+                        return scr_error(resp, resp_max_len, EPD_DIAG_ERR_FORBIDDEN);
+                    }
+                }
+                inspect_off = (uint16_t)(inspect_off + 2U + slen);
             }
             hal->acquire_pins_safe();
             if (diag_ctx != 0) {
