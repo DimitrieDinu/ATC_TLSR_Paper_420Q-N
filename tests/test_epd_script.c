@@ -298,11 +298,57 @@ static void test_physical_arm_expiry_continuous_cs_and_wait_busy(void)
     assert(sctx.arm_active == 0U);
 }
 
+static void test_abort_only_while_active(void)
+{
+    epd_script_ctx_t sctx;
+    epd_diag_ctx_t dctx;
+    uint8_t resp[20];
+    epd_script_ctx_init(&sctx);
+    epd_diag_ctx_init(&dctx);
+    reset_mock();
+
+    const uint8_t code[] = {0x03, 0x02, 0xD0, 0x07, 0xFF, 0x00};
+    uint8_t sid = upload_script(&sctx, &dctx, code, sizeof(code), 0);
+    uint8_t validate[] = {EPD_SCR_CMD_VALIDATE, sid};
+    uint8_t run[] = {EPD_SCR_CMD_RUN, sid, EPD_SCR_MODE_DRY_RUN};
+    uint8_t abort_req[] = {EPD_SCR_CMD_ABORT, sid};
+
+    assert(epd_script_handle_command_with_hal(validate, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 7);
+    assert(epd_script_handle_command_with_hal(run, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
+    assert(sctx.state == EPD_SCR_STATE_WAITING);
+
+    /* A real mid-delay abort must cancel execution. */
+    assert(epd_script_handle_command_with_hal(abort_req, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 4);
+    assert(resp[0] == EPD_SCR_RSP_ABORT && resp[2] == EPD_SCR_STATE_ABORTED);
+    assert(sctx.state == EPD_SCR_STATE_ABORTED && sctx.last_err == EPD_SCR_ERR_ABORTED);
+    assert(m_phys_calls == 0U);
+
+    /* A repeated ABORT must not rewrite a terminal state. */
+    assert(epd_script_handle_command_with_hal(abort_req, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 2);
+    assert(resp[0] == 0xFFU && resp[1] == EPD_DIAG_ERR_TX_BAD_STATE);
+    assert(sctx.state == EPD_SCR_STATE_ABORTED);
+
+    /* Run again and let it complete; then ensure ABORT cannot falsify it. */
+    assert(epd_script_handle_command_with_hal(run, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
+    m_tick += 2000U;
+    epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
+    assert(sctx.state == EPD_SCR_STATE_COMPLETED);
+    uint16_t finished_pc = sctx.pc;
+    uint8_t finished_instructions = sctx.inst_done;
+    assert(epd_script_handle_command_with_hal(abort_req, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 2);
+    assert(resp[0] == 0xFFU && resp[1] == EPD_DIAG_ERR_TX_BAD_STATE);
+    assert(sctx.state == EPD_SCR_STATE_COMPLETED && sctx.last_err == EPD_DIAG_OK);
+    assert(sctx.pc == finished_pc && sctx.inst_done == finished_instructions);
+}
+
 int main(void)
 {
     test_validation_errors();
     test_dry_run_zero_phys_calls_and_delay();
     test_physical_arm_expiry_continuous_cs_and_wait_busy();
+    test_abort_only_while_active();
     printf("All epd_script Phase 4 unit tests passed.\n");
     return 0;
 }
