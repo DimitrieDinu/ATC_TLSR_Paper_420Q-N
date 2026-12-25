@@ -152,6 +152,7 @@ uint8_t epd_diag_spi_read_frame_phys(
     uint8_t cmd_byte,
     uint8_t dc,
     uint8_t rx_len,
+    uint8_t framing,
     uint8_t *out_buf,
     const epd_diag_ctx_t *ctx,
     const epd_diag_hal_t *hal)
@@ -165,31 +166,38 @@ uint8_t epd_diag_spi_read_frame_phys(
     if (dc != EPD_DIAG_TYPE_CMD && dc != EPD_DIAG_TYPE_DATA) {
         return EPD_DIAG_ERR_INVALID_PARAM;
     }
+    if ((framing != EPD_DIAG_READ_CS_CONTINUOUS && framing != EPD_DIAG_READ_CS_SPLIT) ||
+        (framing == EPD_DIAG_READ_CS_SPLIT && !has_cmd)) {
+        return EPD_DIAG_ERR_INVALID_PARAM;
+    }
     if (hal->set_mosi_input == 0 || hal->set_mosi_output == 0 || hal->read_mosi == 0) {
         return EPD_DIAG_ERR_FORBIDDEN;
     }
 
     uint8_t status = EPD_DIAG_OK;
-    uint8_t cs_is_low = 0U;
-    uint8_t mosi_is_input = 0U;
 
     hal->set_clk(0U);
     if (has_cmd) {
         hal->set_dc(0U);
         hal->set_cs(0U);
-        cs_is_low = 1U;
         epd_diag_spi_write_byte_msb(cmd_byte, ctx, hal);
+        if (framing == EPD_DIAG_READ_CS_SPLIT) {
+            /* Factory read helpers end their command phase before data read. */
+            hal->set_clk(0U);
+            hal->set_cs(1U);
+        }
     }
 
-    hal->set_clk(0U);
-    hal->set_dc(dc ? 1U : 0U);
-    if (!cs_is_low) {
-        hal->set_cs(0U);
-        cs_is_low = 1U;
+    /* Release SDA before selecting read phase to avoid bus contention.
+     * CS is still high for split mode and for bare reads. */
+    if (!has_cmd || framing == EPD_DIAG_READ_CS_SPLIT) {
+        hal->set_clk(0U);
     }
-
     hal->set_mosi_input();
-    mosi_is_input = 1U;
+    hal->set_dc(dc ? 1U : 0U);
+    if (!has_cmd || framing == EPD_DIAG_READ_CS_SPLIT) {
+        hal->set_cs(0U);
+    }
     epd_diag_delay_half(ctx, hal);
 
     uint8_t i;
@@ -214,15 +222,11 @@ uint8_t epd_diag_spi_read_frame_phys(
         out_buf[i] = val;
     }
 
-    /* Unconditional safe restoration on both success and failure paths. */
+    /* Deassert CS while SDA is still released, then restore output. */
     hal->set_clk(0U);
-    if (mosi_is_input) {
-        hal->set_mosi_output(0U);
-    }
-    if (cs_is_low) {
-        hal->set_cs(1U);
-    }
-
+    hal->set_cs(1U);
+    hal->set_dc(0U);
+    hal->set_mosi_output(0U);
     return status;
 }
 
@@ -232,6 +236,7 @@ static void epd_diag_dry_run_read_frame(
     uint8_t cmd_byte,
     uint8_t dc,
     uint8_t rx_len,
+    uint8_t framing,
     uint8_t *out_buf)
 {
     ctx->dry_clk = 0U;
@@ -239,6 +244,9 @@ static void epd_diag_dry_run_read_frame(
         epd_diag_dry_run_set_dc(ctx, 0U);
         epd_diag_dry_run_set_cs(ctx, 0U);
         epd_diag_dry_run_write_byte_msb(ctx, cmd_byte);
+        if (framing == EPD_DIAG_READ_CS_SPLIT) {
+            epd_diag_dry_run_set_cs(ctx, 1U);
+        }
     }
     ctx->dry_clk = 0U;
     epd_diag_dry_run_set_dc(ctx, dc ? 1U : 0U);
@@ -256,6 +264,7 @@ static void epd_diag_dry_run_read_frame(
     }
     ctx->dry_clk = 0U;
     epd_diag_dry_run_set_cs(ctx, 1U);
+    epd_diag_dry_run_set_dc(ctx, 0U);
 }
 
 static void epd_diag_tx_abort_internal(
@@ -552,9 +561,10 @@ uint8_t epd_diag_handle_command_with_hal(
     }
 
     case EPD_DIAG_CMD_READ_SPI: {
-        /* Request: 27 RX_LEN [DC [MODE [CMD_BYTE]]] (2..5 bytes).
+        /* Request: 27 RX_LEN [DC [MODE [CMD_BYTE [CS_FRAMING]]]] (2..6 bytes).
+         * CS_FRAMING: 0=continuous (default), 1=split (requires CMD_BYTE).
          * Response: A7 STATUS MODE RX_LEN DATA[0..RX_LEN-1] (max 12 bytes). */
-        if (req_len < 2U || req_len > 5U) {
+        if (req_len < 2U || req_len > 6U) {
             return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
         }
         uint8_t rx_len = req[1];
@@ -569,8 +579,13 @@ uint8_t epd_diag_handle_command_with_hal(
         if (mode != EPD_TX_MODE_PHYSICAL && mode != EPD_TX_MODE_DRY_RUN) {
             return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_PARAM);
         }
-        uint8_t has_cmd = (req_len == 5U) ? 1U : 0U;
+        uint8_t has_cmd = (req_len >= 5U) ? 1U : 0U;
         uint8_t cmd_byte = has_cmd ? req[4] : 0U;
+        uint8_t framing = (req_len == 6U) ? req[5] : EPD_DIAG_READ_CS_CONTINUOUS;
+        if ((framing != EPD_DIAG_READ_CS_CONTINUOUS && framing != EPD_DIAG_READ_CS_SPLIT) ||
+            (framing == EPD_DIAG_READ_CS_SPLIT && !has_cmd)) {
+            return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_PARAM);
+        }
 
         if (epd_diag_ctx_tx_is_active(ctx) ||
             ctx->state == EPD_DIAG_STATE_BUSY || ctx->queue_count > 0U) {
@@ -583,13 +598,13 @@ uint8_t epd_diag_handle_command_with_hal(
         uint8_t rx_buf[EPD_DIAG_MAX_READ_LEN];
         uint8_t i;
         if (mode == EPD_TX_MODE_DRY_RUN) {
-            epd_diag_dry_run_read_frame(ctx, has_cmd, cmd_byte, dc, rx_len, rx_buf);
+            epd_diag_dry_run_read_frame(ctx, has_cmd, cmd_byte, dc, rx_len, framing, rx_buf);
         } else {
             if (!epd_diag_ctx_is_acquired(ctx)) {
                 return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_NOT_ACQ);
             }
             uint8_t err = epd_diag_spi_read_frame_phys(
-                has_cmd, cmd_byte, dc, rx_len, rx_buf, ctx, hal);
+                has_cmd, cmd_byte, dc, rx_len, framing, rx_buf, ctx, hal);
             if (err != EPD_DIAG_OK) {
                 ctx->last_status = err;
                 return epd_diag_error(resp, resp_max_len, err);
