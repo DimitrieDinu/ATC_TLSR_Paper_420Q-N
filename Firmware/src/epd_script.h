@@ -37,7 +37,7 @@
 #define EPD_SCR_OP_CS_BEGIN           0x06U
 #define EPD_SCR_OP_CS_END             0x07U
 #define EPD_SCR_OP_SET_PB5            0x08U  /* 0=float, 1=drive LOW; opt-in */
-#define EPD_SCR_OP_SPI_READ           0x09U  /* RX_LEN DC CMD CS_FRAMING */
+#define EPD_SCR_OP_SPI_READ           0x09U  /* RX_LEN DC HAS_CMD CMD CS_FRAMING */
 #define EPD_SCR_OP_END                0xFFU
 
 /* BLE protocol opcodes (0x40..0x47 / 0xC0..0xC7) */
