@@ -690,8 +690,13 @@ uint8_t epd_script_handle_command_with_hal(
         if (req_len != 1U && req_len != 2U) {
             return scr_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
         }
-        if (req_len == 2U && scr_is_running(ctx) && req[1] != ctx->script_id) {
+        if (req_len == 2U && req[1] != ctx->script_id) {
             return scr_error(resp, resp_max_len, EPD_SCR_ERR_BAD_ID);
+        }
+        /* ABORT only interrupts active execution. Never overwrite a terminal
+         * result (especially COMPLETED) or a staged script's state. */
+        if (!scr_is_running(ctx)) {
+            return scr_error(resp, resp_max_len, EPD_DIAG_ERR_TX_BAD_STATE);
         }
         if (resp_max_len < 4U) {
             return 0U;
