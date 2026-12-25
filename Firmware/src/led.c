@@ -59,6 +59,12 @@ static void led_latch_event(
         st->done_active = 1U;
         st->done_mode = 2U;
         st->done_start_ms = now_ms;
+    } else if (activity == EPD_LED_ACTIVITY_DONE_SCR_READ) {
+        /* The synchronous GPIO read lasts less than a visible LED period:
+         * hold its running pattern AFTER read while GPIOs are safely released. */
+        st->done_active = 1U;
+        st->done_mode = 3U;
+        st->done_start_ms = now_ms;
     }
 }
 
@@ -134,7 +140,14 @@ uint8_t led_state_compute_dual(
 
     /* Precedence 3b: Completion latch (~500 ms) */
     if (st != 0 && st->done_active) {
-        if ((uint32_t)(now_ms - st->done_start_ms) < LED_DONE_HOLD_MS) {
+        uint32_t done_elapsed = (uint32_t)(now_ms - st->done_start_ms);
+        uint32_t done_limit = (st->done_mode == 3U)
+            ? LED_READ_DONE_HOLD_MS : LED_DONE_HOLD_MS;
+        if (done_elapsed < done_limit) {
+            if (st->done_mode == 3U) {
+                return ((done_elapsed / LED_SCR_FLASH_MS) & 1U)
+                    ? LED_COLOR_GREEN : LED_COLOR_RED_GREEN;
+            }
             if (st->done_mode == 1U) {
                 return ((now_ms / LED_DRY_ALT_MS) & 1U)
                     ? LED_COLOR_GREEN
