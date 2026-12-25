@@ -66,6 +66,7 @@
 #define EPD_LED_ACTIVITY_EXEC_SCR_PHYS 6U
 #define EPD_LED_ACTIVITY_DONE_SCR     7U
 #define EPD_LED_ACTIVITY_SCR_ERROR    8U
+#define EPD_LED_ACTIVITY_DONE_SCR_READ 9U
 
 /* Phase 2 request opcodes */
 #define EPD_DIAG_CMD_CAPS             0x20U
