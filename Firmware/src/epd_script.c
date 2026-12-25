@@ -209,6 +209,21 @@ static uint8_t scr_validate_buffer(
             break;
         }
 
+        case EPD_SCR_OP_SPI_READ:
+            /* Integrated read does not run inside explicit CS framing: helper
+             * handles both the command and read phases atomically. */
+            if (len != 4U || cs_low) {
+                *out_err_off = off;
+                return cs_low ? EPD_SCR_ERR_CS_FORBIDDEN : EPD_SCR_ERR_BAD_LENGTH;
+            }
+            if (payload[0] == 0U || payload[0] > EPD_DIAG_MAX_READ_LEN ||
+                payload[1] > EPD_DIAG_TYPE_DATA ||
+                payload[3] > EPD_DIAG_READ_CS_SPLIT) {
+                *out_err_off = off;
+                return EPD_DIAG_ERR_INVALID_PARAM;
+            }
+            break;
+
         case EPD_SCR_OP_SET_PB5:
             /* Power changes with CS active could interrupt an SPI transaction. */
             if (len != 1U) {
@@ -319,7 +334,7 @@ static uint8_t scr_validate_buffer(
 
 uint8_t epd_script_is_command(uint8_t opcode)
 {
-    return (opcode >= EPD_SCR_CMD_CAPS && opcode <= EPD_SCR_CMD_CLEAR) ? 1U : 0U;
+    return (opcode >= EPD_SCR_CMD_CAPS && opcode <= EPD_SCR_CMD_READ_RESULT) ? 1U : 0U;
 }
 
 void epd_script_ctx_init(epd_script_ctx_t *ctx)
@@ -350,6 +365,9 @@ void epd_script_ctx_init(epd_script_ctx_t *ctx)
     ctx->pc = 0U;
     ctx->err_offset = 0U;
     ctx->spi_bytes_sent = 0U;
+    ctx->read_valid = 0U;
+    ctx->read_len = 0U;
+    ctx->read_simulated = 0U;
     ctx->run_start_tick = 0U;
     ctx->wait_start_tick = 0U;
     ctx->wait_timeout_ticks = 0U;
@@ -430,7 +448,7 @@ uint8_t epd_script_handle_command_with_hal(
         resp[8] = (uint8_t)((EPD_SCR_MAX_DELAY_MS >> 8) & 0xFFU);
         resp[9] = (uint8_t)(EPD_SCR_MAX_BUSY_TIMEOUT_MS & 0xFFU);
         resp[10] = (uint8_t)((EPD_SCR_MAX_BUSY_TIMEOUT_MS >> 8) & 0xFFU);
-        resp[11] = (uint8_t)(EPD_SCR_CAP_DRY_RUN | EPD_SCR_CAP_CRC16 | EPD_SCR_CAP_EXPLICIT_ARM | EPD_SCR_CAP_PB5_SCRIPT);
+        resp[11] = (uint8_t)(EPD_SCR_CAP_DRY_RUN | EPD_SCR_CAP_CRC16 | EPD_SCR_CAP_EXPLICIT_ARM | EPD_SCR_CAP_PB5_SCRIPT | EPD_SCR_CAP_INLINE_READ);
         return 12U;
     }
 
@@ -468,6 +486,9 @@ uint8_t epd_script_handle_command_with_hal(
         ctx->err_offset = 0U;
         ctx->last_err = EPD_DIAG_OK;
         ctx->spi_bytes_sent = 0U;
+        ctx->read_valid = 0U;
+        ctx->read_len = 0U;
+        ctx->read_simulated = 0U;
         ctx->busy_was_simulated = 0U;
         scr_disarm(ctx);
 
@@ -636,6 +657,11 @@ uint8_t epd_script_handle_command_with_hal(
             while (inspect_off < ctx->expected_len) {
                 uint8_t sop = ctx->buf[inspect_off];
                 uint8_t slen = ctx->buf[inspect_off + 1U];
+                if (sop == EPD_SCR_OP_SPI_READ &&
+                    (diag_ctx == 0 || hal->set_mosi_input == 0 ||
+                     hal->set_mosi_output == 0 || hal->read_mosi == 0)) {
+                    return scr_error(resp, resp_max_len, EPD_DIAG_ERR_FORBIDDEN);
+                }
                 if (sop == EPD_SCR_OP_SET_PB5) {
                     if ((ctx->buf[inspect_off + 2U] == EPD_DIAG_PB5_OP_DRIVE_LOW &&
                          hal->set_pb5_output_low == 0) ||
@@ -672,6 +698,9 @@ uint8_t epd_script_handle_command_with_hal(
         ctx->err_offset = 0U;
         ctx->inst_done = 0U;
         ctx->spi_bytes_sent = 0U;
+        ctx->read_valid = 0U;
+        ctx->read_len = 0U;
+        ctx->read_simulated = 0U;
         ctx->spi_offset = 0U;
         ctx->cs_low = 0U;
         ctx->implicit_cs = 0U;
@@ -745,6 +774,36 @@ uint8_t epd_script_handle_command_with_hal(
         resp[2] = ctx->state;
         resp[3] = EPD_DIAG_OK;
         return 4U;
+    }
+
+    case EPD_SCR_CMD_READ_RESULT: {
+        /* Stable result snapshot; never performs physical I/O. Response:
+         * C8 SCRIPT_ID STATE MODE RX_LEN FLAGS RX[0..7].
+         * FLAGS bit0: valid; bit1: simulated. */
+        if (req_len != 2U) {
+            return scr_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
+        }
+        if (ctx->script_id == 0U || req[1] != ctx->script_id) {
+            return scr_error(resp, resp_max_len, EPD_SCR_ERR_BAD_ID);
+        }
+        if (scr_is_running(ctx)) {
+            return scr_error(resp, resp_max_len, EPD_SCR_ERR_BUSY);
+        }
+        if (resp_max_len < (uint8_t)(6U + ctx->read_len)) {
+            return 0U;
+        }
+        resp[0] = EPD_SCR_RSP_READ_RESULT;
+        resp[1] = ctx->script_id;
+        resp[2] = ctx->state;
+        resp[3] = ctx->run_mode;
+        resp[4] = ctx->read_valid ? ctx->read_len : 0U;
+        resp[5] = (uint8_t)((ctx->read_valid ? 1U : 0U) |
+                            (ctx->read_simulated ? 2U : 0U));
+        uint8_t i;
+        for (i = 0U; i < resp[4]; ++i) {
+            resp[6U + i] = ctx->read_buf[i];
+        }
+        return (uint8_t)(6U + resp[4]);
     }
 
     case EPD_SCR_CMD_CLEAR: {
@@ -909,6 +968,40 @@ void epd_script_process_with_hal(
                 ctx->pc = (uint16_t)(ctx->pc + 2U + len);
             }
             break;
+        }
+
+        case EPD_SCR_OP_SPI_READ: {
+            /* Bounded, synchronous read (<9 bytes). Called from the main
+             * processing loop, not from BLE ATT callback. The read helper
+             * manages SDA turnaround and CS, then restores MOSI output. */
+            uint8_t rx_len = payload[0];
+            if (is_dry) {
+                uint8_t i;
+                for (i = 0U; i < rx_len; ++i) {
+                    ctx->read_buf[i] = 0U; /* placeholder, never actual data */
+                }
+                ctx->read_simulated = 1U;
+            } else {
+                uint8_t err = epd_diag_spi_read_frame_phys(
+                    1U, payload[2], payload[1], rx_len,
+                    payload[3], ctx->read_buf, diag_ctx, hal);
+                if (err != EPD_DIAG_OK) {
+                    ctx->read_valid = 0U;
+                    ctx->read_len = 0U;
+                    scr_abort_internal(ctx, diag_ctx, hal,
+                                       EPD_SCR_STATE_ERROR, err);
+                    return;
+                }
+                ctx->read_simulated = 0U;
+            }
+            ctx->read_len = rx_len;
+            ctx->read_valid = 1U;
+            ctx->spi_bytes_sent = (uint16_t)(ctx->spi_bytes_sent + 1U + rx_len);
+            ctx->inst_done++;
+            ctx->pc = (uint16_t)(ctx->pc + 2U + len);
+            /* Consume the remaining per-loop budget after the synchronous
+             * transaction so it cannot be followed by extra SPI this tick. */
+            return;
         }
 
         case EPD_SCR_OP_SET_PB5:
