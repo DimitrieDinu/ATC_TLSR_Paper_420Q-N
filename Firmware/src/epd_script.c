@@ -212,13 +212,15 @@ static uint8_t scr_validate_buffer(
         case EPD_SCR_OP_SPI_READ:
             /* Integrated read does not run inside explicit CS framing: helper
              * handles both the command and read phases atomically. */
-            if (len != 4U || cs_low) {
+            if (len != 5U || cs_low) {
                 *out_err_off = off;
                 return cs_low ? EPD_SCR_ERR_CS_FORBIDDEN : EPD_SCR_ERR_BAD_LENGTH;
             }
             if (payload[0] == 0U || payload[0] > EPD_DIAG_MAX_READ_LEN ||
                 payload[1] > EPD_DIAG_TYPE_DATA ||
-                payload[3] > EPD_DIAG_READ_CS_SPLIT) {
+                payload[2] > 1U ||
+                payload[4] > EPD_DIAG_READ_CS_SPLIT ||
+                (!payload[2] && payload[4] == EPD_DIAG_READ_CS_SPLIT)) {
                 *out_err_off = off;
                 return EPD_DIAG_ERR_INVALID_PARAM;
             }
@@ -983,8 +985,8 @@ void epd_script_process_with_hal(
                 ctx->read_simulated = 1U;
             } else {
                 uint8_t err = epd_diag_spi_read_frame_phys(
-                    1U, payload[2], payload[1], rx_len,
-                    payload[3], ctx->read_buf, diag_ctx, hal);
+                    payload[2], payload[3], payload[1], rx_len,
+                    payload[4], ctx->read_buf, diag_ctx, hal);
                 if (err != EPD_DIAG_OK) {
                     ctx->read_valid = 0U;
                     ctx->read_len = 0U;
