@@ -117,6 +117,10 @@ static void scr_abort_internal(
     ctx->spi_offset = 0U;
     ctx->wait_kind = SCR_WAIT_NONE;
     ctx->state = final_state;
+    /* A failed/aborted run must not expose a partial read as valid data. */
+    ctx->read_valid = 0U;
+    ctx->read_len = 0U;
+    ctx->read_simulated = 0U;
     ctx->last_err = err_code;
     ctx->err_offset = ctx->pc;
     scr_disarm(ctx);
