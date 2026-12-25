@@ -1,11 +1,11 @@
-# Hanshow 420Q-N BLE Diagnostic Protocol (Phases 1–3.1)
+# Hanshow 420Q-N BLE Diagnostic Protocol (Phases 1–4)
 
 BLE transport:
 - **Device name:** `420Q_XXXXXX`
 - **Service UUID:** `0x1F10`
 - **Characteristic UUID:** `0x1F1F` (`WRITE` + `NOTIFY`)
 - Enable notifications (CCCD bit 0) before sending commands.
-- Single pending 20-byte response buffer (`diag_response[20]`). Writes arriving while a notification is still queued are dropped (backpressure). Async SPI execution **never** overwrites `diag_response`.
+- Single pending 20-byte response buffer (`diag_response[20]`). Async execution **never** overwrites `diag_response`.
 
 ## Verified Hardware Pinout (420Q-N)
 
@@ -20,95 +20,87 @@ BLE transport:
 
 > **Hardware SPI warning:** Telink SDK hardware SPI group `B6B7D2D7` conflicts with `PB7` (`D/C`). All physical transfers use **software SPI Mode 0 (CPOL=0, CPHA=0), MSB-first**.
 
-Excluded pins (never exposed or driven): `PA7` (SWire / blue LED), `PB4`/`PD3` (LEDs), `PC5` (unverified `EPD_ENABLE`), and NFC pins (`PC0`, `PC1`, `PC4`, `PC6`).
+Excluded pins: `PA7` (SWire / blue LED), `PB4`/`PD3` (LEDs), `PC5` (unverified `EPD_ENABLE`), NFC pins (`PC0`, `PC1`, `PC4`, `PC6`).
 
 ## Error Codes (`FF ERROR_CODE`)
 
-| Code | Name | Meaning |
-|------|------|---------|
-| `0x00` | `OK` | Success |
-| `0x01` | `INVALID_LEN` | Unexpected packet length, length mismatch, or empty COMMIT |
-| `0x02` | `INVALID_PIN` | Pin ID not in `0x00..0x05` |
-| `0x03` | `FORBIDDEN` | Output/write on `PA1`, write while input, or conflicting GPIO op while SPI/dry-run active |
-| `0x04` | `INVALID_PARAM` | Invalid mode, level, SPI type, or timing value |
-| `0x05` | `UNKNOWN_CMD` | Unrecognized opcode |
-| `0x06` | `ALREADY_ACQUIRED` | `21` while SPI bus already acquired |
-| `0x07` | `NOT_ACQUIRED` | `22`, `24`, or `25` while bus is `IDLE` |
-| `0x08` | `QUEUE_FULL` | Phase 2 queue (`4` jobs) is full |
-| `0x09` | `TX_ACTIVE` | `31` (BEGIN) while a transaction is already active |
-| `0x0A` | `TX_BUSY` | Conflicting Phase 2 op or timing change during active/executing transaction |
-| `0x0B` | `TX_BAD_ID` | Stale or mismatched `TX_ID` |
-| `0x0C` | `TX_OVERFLOW` | Staged segment count (`16`) or buffer (`256 B`) exceeded |
-| `0x0D` | `TX_BAD_STATE` | Invalid state transition (e.g., duplicate COMMIT, APPEND outside STAGING) |
-| `0x0E` | `TX_ABORTED` | Aborted by `35` or BLE disconnect |
-| `0x0F` | `TX_TIMEOUT` | Incomplete staged transaction exceeded `60 s` inactivity timeout |
+- `0x00`–`0x0F`: Phase 1–3.1 (`OK`, `INVALID_LEN`, `INVALID_PIN`, `FORBIDDEN`, `INVALID_PARAM`, `UNKNOWN_CMD`, `ALREADY_ACQ`, `NOT_ACQ`, `QUEUE_FULL`, `TX_ACTIVE`, `TX_BUSY`, `TX_BAD_ID`, `TX_OVERFLOW`, `TX_BAD_STATE`, `TX_ABORTED`, `TX_TIMEOUT`).
+- `0x10` `SCR_ERR_BUSY` · `0x11` `SCR_ERR_BAD_ID` · `0x12` `SCR_ERR_BAD_OFFSET` · `0x13` `SCR_ERR_NOT_VALIDATED` · `0x14` `SCR_ERR_NOT_ARMED` · `0x15` `SCR_ERR_CRC_MISMATCH` · `0x16` `SCR_ERR_UNKNOWN_OP` · `0x17` `SCR_ERR_TRUNCATED` · `0x18` `SCR_ERR_BAD_LENGTH` · `0x19` `SCR_ERR_CS_BALANCE` · `0x1A` `SCR_ERR_CS_FORBIDDEN` · `0x1B` `SCR_ERR_MISSING_END` · `0x1C` `SCR_ERR_BUSY_TIMEOUT` · `0x1D` `SCR_ERR_GLOBAL_TIMEOUT` · `0x1E` `SCR_ERR_ABORTED` · `0x1F` `SCR_ERR_MAX_INST`.
 
-## Phase 1 (GPIO) & Phase 2 (Single-Frame SPI)
+## Phases 1–3.1 Summary
 
-- `01` → `81 50 4F 4E 47` (PING)
-- `02 <data...>` → `82 <data...>` (ECHO, up to 18 bytes)
-- `10 PIN MODE` → `90 PIN MODE 00`
-- `11 PIN LEVEL` → `91 PIN LEVEL 00`
-- `12 PIN` → `92 PIN LEVEL`
-- `13` → `93 01 3F 00`
-- `20` → `A0 01 11 04 04 01`
-- `21` → `A1 01 00` (acquire; preloads `CS=HIGH`, `RESET=HIGH`, `CLK=LOW`)
-- `22 TYPE LEN DATA...` → `A2 JOB_ID STATE 00` (1..17 bytes, distinct CS frame)
-- `23` → `A3 LEVEL` (`BUSY`)
-- `24 LEVEL` → `A4 LEVEL 00` (`RESET`, acquired only)
-- `25` → `A5 00 00` (release to floating inputs)
-- `26` → `A6 STATE ACTIVE_ID QUEUED PENDING_BYTES COMPLETED LAST_STATUS`
+- `01` → `81 50 4F 4E 47` · `02 <data...>` → `82 <data...>`
+- `10`–`13` / `90`–`93`: GPIO diagnostics
+- `20`–`26` / `A0`–`A6`: Single-frame software SPI
+- `30`–`36` / `B0`–`B6`: Staged continuous-`CS` transactions (`60 s` inactivity timeout, `31 01` dry-run)
 
-## Phase 3.1: Extended SPI Transaction Engine (`0x30`–`0x36`)
+## Phase 4: EPD Bytecode Script Interpreter (`0x40`–`0x47`)
 
-- **RAM budget:** `256 B` payload + `16 × 4 B` segment table + small simulation/LED metadata (~`350 B` total in retained SRAM). No flash writes.
-- **Staging timeout:** `60,000 ms` inactivity timeout (refreshed on each successful `APPEND`, **not** on `STATUS`), 32-bit `clock_time()` wraparound safe.
-- **Dry-run execution (`31 01`):** Hardware-isolated simulation path that invokes **zero** physical GPIO callbacks across `BEGIN`, `APPEND`, `COMMIT`, `EXECUTING`, `COMPLETED`, `ABORT`, timeout, and disconnect. Mode is immutable until completion, abort, or timeout.
-- **Bounded execution:** max `4` bytes per `main_loop()` iteration.
-- **Timing:** default `5 µs` half-bit delay; configurable `2..50 µs` via `36` while idle. Mode 0 MSB-first is fixed.
+Limits (RAM-only, **no flash writes**):
+- Buffer: `512 B` (`~560 B` total retained SRAM for `epd_script_ctx_t`)
+- Max instructions: `64` · Max append payload: `15 B` · Max SPI bytes/tick: `4`
+- Max `DELAY_MS`: `2000 ms` · Max `WAIT_BUSY` timeout: `2000 ms` (nonzero)
+- Global execution timeout: `10000 ms` · Physical arm expiry: `10000 ms`
 
-Transaction states (`TX_STATE`):
-`00` `IDLE` · `01` `STAGING` · `02` `ACCEPTED` · `03` `EXECUTING` · `04` `COMPLETED` · `05` `ABORTED` · `06` `ERROR`
+### Bytecode Encoding (`OPCODE LENGTH PAYLOAD...`)
 
-| Opcode | Request format | Response format | Notes |
-|--------|----------------|-----------------|-------|
-| `0x30` | `30` | `B0 VER BUF_LO BUF_HI MAX_SEG MAX_APPEND MAX_PER_TICK HALF_US MIN_US MAX_US FLAGS` | `B0 01 00 01 10 10 04 05 02 32 01` (`FLAGS` bit 0 = dry-run supported) |
-| `0x31` | `31` or `31 MODE` | `B1 TX_ID TX_STATE 00` | `MODE`: omitted/`00`=physical, `01`=dry-run |
-| `0x32` | `32 TX_ID TYPE LEN DATA...` | `B2 TX_ID SEG_COUNT TOTAL_LO TOTAL_HI 00` | `TYPE`: `00`=cmd, `01`=data; `1 <= LEN <= 16` |
-| `0x33` | `33 TX_ID` | `B3 TX_ID 02 TOTAL_LO TOTAL_HI 00` | Marks `ACCEPTED` (not `COMPLETED`!) |
-| `0x34` | `34` | `B4 TX_ID TX_STATE SEG_COUNT TOTAL_LO TOTAL_HI DONE_LO DONE_HI LAST_STATUS HALF_US TX_MODE` | Appends `TX_MODE` (`00`=physical, `01`=dry-run) |
-| `0x35` | `35 [TX_ID]` | `B5 TX_ID 05 00` | Abort, clean up state (no GPIO calls in dry-run) |
-| `0x36` | `36 HALF_US` | `B6 HALF_US 00` | `2 <= HALF_US <= 50` (while not executing) |
+| Opcode | Instruction | Payload | Rules |
+|--------|-------------|---------|-------|
+| `0x01` | `SPI_COMMAND` | 1–16 bytes | `D/C=0`; auto CS-framed if outside `CS_BEGIN`..`CS_END` |
+| `0x02` | `SPI_DATA` | 1–16 bytes | `D/C=1`; auto CS-framed if outside `CS_BEGIN`..`CS_END` |
+| `0x03` | `DELAY_MS` | `uint16` LE (`0..2000`) | Only while `CS=HIGH` |
+| `0x04` | `SET_RESET` | `00` or `01` | Only while `CS=HIGH` |
+| `0x05` | `WAIT_BUSY` | `level` (`00`/`01`), `timeout_ms` `uint16` LE (`1..2000`) | Simulated in dry-run (flagged in `C5`) |
+| `0x06` | `CS_BEGIN` | empty (`00`) | No nesting |
+| `0x07` | `CS_END` | empty (`00`) | Must match `CS_BEGIN` |
+| `0xFF` | `END` | empty (`00`) | Required, final, `CS=HIGH` |
 
-## LED Activity Indicators (`PB4` Red, `PD3` Green; `PA7` Never Touched)
+### BLE Opcodes (`0x40`–`0x47` / `0xC0`–`0xC7`)
 
-| State | LED Behavior |
+States: `00` `EMPTY` · `01` `UPLOADING` · `02` `VALIDATED` · `03` `RUNNING` · `04` `WAITING` · `05` `COMPLETED` · `06` `ABORTED` · `07` `ERROR`
+
+| Opcode | Request format | Response format |
+|--------|----------------|-----------------|
+| `0x40` | `40` | `C0 VER BUF_LO BUF_HI MAX_APPEND MAX_INST MAX_PER_TICK MAX_DELAY_LO MAX_DELAY_HI MAX_BUSY_LO MAX_BUSY_HI FLAGS` (`FLAGS=07`) |
+| `0x41` | `41 TOTAL_LO TOTAL_HI [CRC_LO CRC_HI]` | `C1 SCRIPT_ID STATE STATUS` |
+| `0x42` | `42 SCRIPT_ID OFF_LO OFF_HI LEN DATA...` | `C2 SCRIPT_ID RX_LO RX_HI STATE STATUS` (`1 <= LEN <= 15`) |
+| `0x43` | `43 SCRIPT_ID` | OK: `C3 SCRIPT_ID 02 INST_COUNT TOTAL_LO TOTAL_HI 00` / Err: `C3 SCRIPT_ID 07 ERR_OFF_LO ERR_OFF_HI ERR_CODE` |
+| `0x44` | `44 SCRIPT_ID MODE` | `C4 SCRIPT_ID STATE MODE 00` (`MODE`: `00`=dry-run, `01`=physical [requires arm], `02`=arm physical for `10 s`) |
+| `0x45` | `45` | `C5 SCRIPT_ID STATE MODE PC_LO PC_HI INST_DONE SPI_LO SPI_HI ERR_CODE FLAGS` (`FLAGS` bit 0=BUSY simulated, bit 1=armed, bit 2=CS low, bit 3=last BUSY high) |
+| `0x46` | `46 [SCRIPT_ID]` | `C6 SCRIPT_ID STATE STATUS` |
+| `0x47` | `47` | `C7 00 00` |
+
+## LED Indications (`PB4` Red, `PD3` Green; `PA7` Never Touched)
+
+| State | Behavior |
 |---|---|
-| Advertising (disconnected) | Short red pulse (`80 ms` every `2000 ms`) |
-| Connected / idle / `STAGING` | Solid green |
-| Physical SPI `EXECUTING` + `500 ms` latch | Red + green simultaneously |
-| Dry-run `EXECUTING` + `500 ms` latch | Alternating red / green (`100 ms`) |
-| Error / timeout (`1000 ms` latch) | Solid red, then baseline |
+| Advertising | Short red pulse (`80 ms / 2000 ms`) |
+| Connected idle / upload / validate | Solid green |
+| Dry-run (TX or script) | Alternating red/green (`100 ms`) |
+| Physical script `RUNNING` / `WAITING` / `DELAY` | Solid green + red flashing (`100 ms` ON / `100 ms` OFF) |
+| Script completed | Both LEDs ON (`500 ms`), then solid green |
+| Script error / timeout | Three red flashes (`150 ms` ON/OFF × 3), then solid green |
 
-Precedence: Disconnected → Error → Executing/Completion → Connected idle.
+## Exact HEX-Only Dry-Run Test Sequence (Dummy Script, 17 Bytes)
 
-## Exact Dry-Run Manual BLE Test Sequence
+Script (`tests/fixtures/example_dummy.epd`):
+`06 00 01 01 00 02 02 AA 55 07 00 03 02 0A 00 FF 00` (17 bytes, CRC16-CCITT via `tools/epd_script_tool.py`)
 
-1. `30` → `B0 01 00 01 10 10 04 05 02 32 01` (verify dry-run flag `01`)
-2. `31 01` → `B1 01 01 00` (`BEGIN` dry-run, `TX_ID=01`, `STAGING`)
-3. `31 00` → `FF 09` (duplicate BEGIN cannot switch mode)
-4. `21` → `FF 0A` (Phase 2 physical acquire blocked during dry-run)
-5. `10 00 01` → `FF 03` (Phase 1 GPIO mode change blocked during dry-run)
-6. `32 01 00 01 00` → `B2 01 01 01 00 00` (append 1-byte dummy cmd)
-7. `32 01 01 03 AA 55 F0` → `B2 01 02 04 00 00` (append 3-byte dummy data)
-8. `33 01` → `B3 01 02 04 00 00` (`COMMIT` → `ACCEPTED`; LED alternates red/green ~500 ms on execution)
-9. `34` → `B4 01 04 02 04 00 04 00 00 05 01` (`COMPLETED`, `DONE=4`, `TX_MODE=01`)
-10. `31 01` → `B1 02 01 00` then `35 02` → `B5 02 05 00` (dry-run abort, zero GPIO access)
+1. `40` → `C0 01 00 02 0F 40 04 D0 07 D0 07 07`
+2. `41 11 00` → `C1 01 01 00` (`BEGIN`, no CRC for quick manual test, `SCRIPT_ID=01`)
+3. `42 01 00 00 0F 06 00 01 01 00 02 02 AA 55 07 00 03 02 0A 00` → `C2 01 0F 00 01 00`
+4. `42 01 0F 00 02 FF 00` → `C2 01 11 00 01 00`
+5. `43 01` → `C3 01 02 06 11 00 00` (`VALIDATED`, `6` instructions)
+6. `44 01 00` → `C4 01 03 00 00` (`RUNNING` dry-run; zero physical GPIO calls)
+7. `45` → `C5 01 05 00 11 00 06 03 00 00 00` (`COMPLETED`, `6` inst, `3` SPI bytes)
+8. `47` → `C7 00 00` (`CLEAR`)
 
-## Host Unit Tests
+## Host Unit Tests & Python CLI
 
 ```sh
 gcc -std=c99 -Wall -Wextra -Werror -o test_gpio_diag Firmware/src/gpio_diag.c tests/test_gpio_diag.c -DGPIO_DIAG_HOST_TEST && ./test_gpio_diag
 gcc -std=c99 -Wall -Wextra -Werror -o test_epd_diag Firmware/src/epd_diag.c tests/test_epd_diag.c -DEPD_DIAG_HOST_TEST && ./test_epd_diag
+gcc -std=c99 -Wall -Wextra -Werror -o test_epd_script Firmware/src/epd_script.c Firmware/src/epd_diag.c tests/test_epd_script.c -DEPD_SCRIPT_HOST_TEST -DEPD_DIAG_HOST_TEST && ./test_epd_script
 gcc -std=c99 -Wall -Wextra -Werror -o test_led Firmware/src/led.c tests/test_led.c -DLED_HOST_TEST && ./test_led
+python3 tools/epd_script_tool.py tests/fixtures/example_dummy.epd
 ```

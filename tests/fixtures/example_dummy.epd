@@ -1,0 +1,8 @@
+# Dummy example script for dry-run testing ONLY.
+# Contains placeholder bytes, NOT an EPD initialization sequence.
+CS_BEGIN
+CMD 00
+DATA AA 55
+CS_END
+DELAY 10
+END

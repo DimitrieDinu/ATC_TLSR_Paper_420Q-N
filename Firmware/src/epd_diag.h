@@ -53,13 +53,16 @@
 #define EPD_TX_STATE_ABORTED          5U
 #define EPD_TX_STATE_ERROR            6U
 
-/* Read-only LED activity hints exported by epd_diag */
+/* Read-only LED activity hints exported by epd_diag / epd_script */
 #define EPD_LED_ACTIVITY_NONE         0U
 #define EPD_LED_ACTIVITY_EXEC_PHYS    1U
 #define EPD_LED_ACTIVITY_EXEC_DRY     2U
 #define EPD_LED_ACTIVITY_DONE_PHYS    3U
 #define EPD_LED_ACTIVITY_DONE_DRY     4U
 #define EPD_LED_ACTIVITY_ERROR        5U
+#define EPD_LED_ACTIVITY_EXEC_SCR_PHYS 6U
+#define EPD_LED_ACTIVITY_DONE_SCR     7U
+#define EPD_LED_ACTIVITY_SCR_ERROR    8U
 
 /* Phase 2 request opcodes */
 #define EPD_DIAG_CMD_CAPS             0x20U
@@ -209,11 +212,19 @@ uint8_t epd_diag_handle_command_with_hal(
 void epd_diag_process_with_hal(epd_diag_ctx_t *ctx, const epd_diag_hal_t *hal);
 void epd_diag_force_release_with_hal(epd_diag_ctx_t *ctx, const epd_diag_hal_t *hal);
 
+/* Shared software SPI single-byte writer (reused by epd_script.c). */
+void epd_diag_spi_write_byte_phys(
+    uint8_t byte,
+    const epd_diag_ctx_t *ctx,
+    const epd_diag_hal_t *hal);
+
 /* Target-side API (uses Telink 8258 GPIO driver, software SPI mode 0). */
 void epd_diag_init(void);
 uint8_t epd_diag_is_acquired(void);
 uint8_t epd_diag_blocks_gpio(void);
 uint8_t epd_diag_get_led_activity(uint8_t *event_seq);
+epd_diag_ctx_t *epd_diag_get_ctx(void);
+const epd_diag_hal_t *epd_diag_get_hal(void);
 uint8_t epd_diag_handle_command(
     const uint8_t *req,
     uint16_t req_len,

@@ -1,0 +1,308 @@
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define EPD_DIAG_HOST_TEST
+#define EPD_SCRIPT_HOST_TEST
+#include "../Firmware/src/epd_diag.h"
+#include "../Firmware/src/epd_script.h"
+
+#define MAX_CAP 256
+
+static uint8_t m_cs, m_dc, m_clk, m_mosi, m_rst, m_busy;
+static uint32_t m_tick;
+static uint32_t m_phys_calls;
+static uint32_t m_cs_low_edges, m_cs_high_edges;
+static uint32_t m_dc_clk_high_errs;
+static uint8_t m_cap[MAX_CAP];
+static uint8_t m_cap_dc[MAX_CAP];
+static uint32_t m_cap_len;
+static uint8_t m_shreg, m_shbits, m_prev_clk;
+
+static void reset_mock(void)
+{
+    m_cs = 1U; m_dc = 0U; m_clk = 0U; m_mosi = 0U; m_rst = 1U; m_busy = 0U;
+    m_tick = 100U;
+    m_phys_calls = 0U;
+    m_cs_low_edges = 0U; m_cs_high_edges = 0U;
+    m_dc_clk_high_errs = 0U;
+    m_cap_len = 0U; m_shreg = 0U; m_shbits = 0U; m_prev_clk = 0U;
+    memset(m_cap, 0, sizeof(m_cap));
+    memset(m_cap_dc, 0, sizeof(m_cap_dc));
+}
+
+static void h_acq(void) { m_phys_calls++; m_cs = 1U; m_rst = 1U; m_clk = 0U; m_prev_clk = 0U; }
+static void h_rel(void) { m_phys_calls++; }
+static void h_cs(uint8_t l)
+{
+    m_phys_calls++;
+    if (m_cs && !l) { m_cs_low_edges++; }
+    else if (!m_cs && l) { m_cs_high_edges++; }
+    m_cs = l;
+}
+static void h_dc(uint8_t l)
+{
+    m_phys_calls++;
+    if (l != m_dc && m_clk != 0U) { m_dc_clk_high_errs++; }
+    m_dc = l;
+}
+static void h_mosi(uint8_t l) { m_phys_calls++; m_mosi = l; }
+static void h_rst(uint8_t l)  { m_phys_calls++; m_rst = l; }
+static uint8_t h_busy(void)   { m_phys_calls++; return m_busy; }
+static void h_dly(void)       { m_phys_calls++; }
+static void h_dly_us(uint8_t u) { (void)u; m_phys_calls++; }
+static uint32_t h_tick(void)  { return m_tick; }
+static void h_clk(uint8_t l)
+{
+    m_phys_calls++;
+    if (!m_prev_clk && l) {
+        m_shreg = (uint8_t)((m_shreg << 1) | (m_mosi ? 1U : 0U));
+        m_shbits++;
+        if (m_shbits == 8U && m_cap_len < MAX_CAP) {
+            m_cap[m_cap_len] = m_shreg;
+            m_cap_dc[m_cap_len] = m_dc;
+            m_cap_len++;
+            m_shreg = 0U;
+            m_shbits = 0U;
+        }
+    }
+    m_prev_clk = l;
+    m_clk = l;
+}
+
+static const epd_diag_hal_t mock_hal = {
+    .acquire_pins_safe = h_acq,
+    .release_pins_safe = h_rel,
+    .set_cs = h_cs,
+    .set_dc = h_dc,
+    .set_clk = h_clk,
+    .set_mosi = h_mosi,
+    .set_reset = h_rst,
+    .read_busy = h_busy,
+    .delay_half_bit = h_dly,
+    .delay_half_bit_us = h_dly_us,
+    .get_tick = h_tick,
+    .ticks_per_ms = 1U,
+};
+
+static uint8_t upload_script(
+    epd_script_ctx_t *sctx,
+    epd_diag_ctx_t *dctx,
+    const uint8_t *code,
+    uint16_t len,
+    uint8_t use_crc)
+{
+    uint8_t resp[20];
+    uint8_t begin[5];
+    uint16_t blen = 3U;
+    begin[0] = 0x41;
+    begin[1] = (uint8_t)(len & 0xFFU);
+    begin[2] = (uint8_t)((len >> 8) & 0xFFU);
+    if (use_crc) {
+        uint16_t crc = epd_script_crc16(code, len);
+        begin[3] = (uint8_t)(crc & 0xFFU);
+        begin[4] = (uint8_t)((crc >> 8) & 0xFFU);
+        blen = 5U;
+    }
+    assert(epd_script_handle_command_with_hal(begin, blen, resp, sizeof(resp), sctx, dctx, &mock_hal) == 4);
+    uint8_t sid = resp[1];
+    uint16_t off = 0U;
+    while (off < len) {
+        uint8_t chunk = (uint8_t)((len - off) > EPD_SCR_MAX_APPEND ? EPD_SCR_MAX_APPEND : (len - off));
+        uint8_t pkt[20];
+        pkt[0] = 0x42;
+        pkt[1] = sid;
+        pkt[2] = (uint8_t)(off & 0xFFU);
+        pkt[3] = (uint8_t)((off >> 8) & 0xFFU);
+        pkt[4] = chunk;
+        memcpy(&pkt[5], &code[off], chunk);
+        assert(epd_script_handle_command_with_hal(pkt, (uint16_t)(5U + chunk), resp, sizeof(resp), sctx, dctx, &mock_hal) == 6);
+        off = (uint16_t)(off + chunk);
+    }
+    return sid;
+}
+
+static void test_validation_errors(void)
+{
+    epd_script_ctx_t sctx;
+    epd_diag_ctx_t dctx;
+    uint8_t resp[20];
+    epd_script_ctx_init(&sctx);
+    epd_diag_ctx_init(&dctx);
+    reset_mock();
+
+    /* Unknown opcode */
+    const uint8_t bad_op[] = {0x99, 0x00, 0xFF, 0x00};
+    uint8_t sid = upload_script(&sctx, &dctx, bad_op, sizeof(bad_op), 0);
+    uint8_t val[] = {0x43, sid};
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 6);
+    assert(resp[2] == EPD_SCR_STATE_ERROR && resp[5] == EPD_SCR_ERR_UNKNOWN_OP);
+
+    /* Truncated instruction */
+    const uint8_t trunc[] = {0x01, 0x03, 0xAA};
+    sid = upload_script(&sctx, &dctx, trunc, sizeof(trunc), 0);
+    val[1] = sid;
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 6);
+    assert(resp[5] == EPD_SCR_ERR_TRUNCATED);
+
+    /* Nested CS_BEGIN */
+    const uint8_t nest[] = {0x06, 0x00, 0x06, 0x00, 0x07, 0x00, 0xFF, 0x00};
+    sid = upload_script(&sctx, &dctx, nest, sizeof(nest), 0);
+    val[1] = sid;
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 6);
+    assert(resp[5] == EPD_SCR_ERR_CS_BALANCE && resp[3] == 2);
+
+    /* Missing END */
+    const uint8_t no_end[] = {0x01, 0x01, 0x00};
+    sid = upload_script(&sctx, &dctx, no_end, sizeof(no_end), 0);
+    val[1] = sid;
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 6);
+    assert(resp[5] == EPD_SCR_ERR_MISSING_END);
+
+    /* DELAY inside CS_BEGIN..CS_END forbidden */
+    const uint8_t dly_in_cs[] = {0x06, 0x00, 0x03, 0x02, 0x01, 0x00, 0x07, 0x00, 0xFF, 0x00};
+    sid = upload_script(&sctx, &dctx, dly_in_cs, sizeof(dly_in_cs), 0);
+    val[1] = sid;
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 6);
+    assert(resp[5] == EPD_SCR_ERR_CS_FORBIDDEN);
+
+    /* Invalid RESET level */
+    const uint8_t bad_rst[] = {0x04, 0x01, 0x02, 0xFF, 0x00};
+    sid = upload_script(&sctx, &dctx, bad_rst, sizeof(bad_rst), 0);
+    val[1] = sid;
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 6);
+    assert(resp[5] == EPD_DIAG_ERR_INVALID_PARAM);
+
+    /* Idempotent retry accepted, wrong offset rejected */
+    const uint8_t ok[] = {0x01, 0x01, 0x00, 0xFF, 0x00};
+    sid = upload_script(&sctx, &dctx, ok, sizeof(ok), 1);
+    uint8_t retry[] = {0x42, sid, 0x00, 0x00, 5, 0x01, 0x01, 0x00, 0xFF, 0x00};
+    assert(epd_script_handle_command_with_hal(retry, 10, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 6);
+    uint8_t bad_off[] = {0x42, sid, 0x02, 0x00, 1, 0xAA};
+    assert(epd_script_handle_command_with_hal(bad_off, 6, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 2);
+    assert(resp[1] == EPD_SCR_ERR_BAD_OFFSET);
+}
+
+static void test_dry_run_zero_phys_calls_and_delay(void)
+{
+    epd_script_ctx_t sctx;
+    epd_diag_ctx_t dctx;
+    uint8_t resp[20];
+    epd_script_ctx_init(&sctx);
+    epd_diag_ctx_init(&dctx);
+    reset_mock();
+
+    /* Example fixture: CS_BEGIN, CMD 00, DATA AA 55, CS_END, DELAY 10, WAIT_BUSY 0 50, END */
+    const uint8_t code[] = {
+        0x06, 0x00,
+        0x01, 0x01, 0x00,
+        0x02, 0x02, 0xAA, 0x55,
+        0x07, 0x00,
+        0x03, 0x02, 0x0A, 0x00,
+        0x05, 0x03, 0x00, 0x32, 0x00,
+        0xFF, 0x00
+    };
+    uint8_t sid = upload_script(&sctx, &dctx, code, sizeof(code), 1);
+    uint8_t val[] = {0x43, sid};
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 7);
+    assert(resp[2] == EPD_SCR_STATE_VALIDATED && resp[3] == 7);
+
+    /* Run dry-run */
+    uint8_t run_dry[] = {0x44, sid, EPD_SCR_MODE_DRY_RUN};
+    assert(epd_script_handle_command_with_hal(run_dry, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    assert(epd_script_ctx_blocks_resources(&sctx) == 1U);
+
+    /* Tick 1: executes CS_BEGIN..DELAY 10 and yields WAITING */
+    epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
+    assert(sctx.state == EPD_SCR_STATE_WAITING && sctx.dry_cs == 1U);
+    assert(sctx.dry_cs_low_edges == 1U && sctx.dry_cs_high_edges == 1U);
+
+    /* Advance 10 ms -> WAIT_BUSY(0) simulated succeeds -> END */
+    m_tick += 10U;
+    epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
+    assert(sctx.state == EPD_SCR_STATE_COMPLETED);
+    assert(sctx.spi_bytes_sent == 3U && sctx.busy_was_simulated == 1U);
+
+    /* STATUS reports busy_simulated flag */
+    uint8_t st[] = {0x45};
+    assert(epd_script_handle_command_with_hal(st, 1, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 11);
+    assert((resp[10] & EPD_SCR_FLAG_BUSY_SIMULATED) != 0U);
+
+    /* ZERO physical HAL calls throughout entire dry-run! */
+    assert(m_phys_calls == 0U);
+}
+
+static void test_physical_arm_expiry_continuous_cs_and_wait_busy(void)
+{
+    epd_script_ctx_t sctx;
+    epd_diag_ctx_t dctx;
+    uint8_t resp[20];
+    epd_script_ctx_init(&sctx);
+    epd_diag_ctx_init(&dctx);
+    reset_mock();
+
+    const uint8_t code[] = {
+        0x06, 0x00,
+        0x01, 0x01, 0x12,
+        0x02, 0x02, 0xAB, 0xCD,
+        0x07, 0x00,
+        0x05, 0x03, 0x00, 0x64, 0x00,
+        0xFF, 0x00
+    };
+    uint8_t sid = upload_script(&sctx, &dctx, code, sizeof(code), 1);
+    uint8_t val[] = {0x43, sid};
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 7);
+
+    /* Physical RUN without ARM rejected */
+    uint8_t run_phys[] = {0x44, sid, EPD_SCR_MODE_PHYSICAL};
+    assert(epd_script_handle_command_with_hal(run_phys, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 2);
+    assert(resp[1] == EPD_SCR_ERR_NOT_ARMED);
+
+    /* ARM, then expire after 10 s -> rejected */
+    uint8_t arm[] = {0x44, sid, EPD_SCR_MODE_ARM_PHYSICAL};
+    assert(epd_script_handle_command_with_hal(arm, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    m_tick += EPD_SCR_ARM_TIMEOUT_MS;
+    assert(epd_script_handle_command_with_hal(run_phys, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 2);
+    assert(resp[1] == EPD_SCR_ERR_NOT_ARMED);
+
+    /* Re-ARM and run with BUSY=1 initially -> yields WAITING */
+    m_busy = 1U;
+    assert(epd_script_handle_command_with_hal(arm, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    assert(epd_script_handle_command_with_hal(run_phys, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
+    assert(sctx.state == EPD_SCR_STATE_WAITING);
+    assert(m_cs_low_edges == 1U && m_cs_high_edges == 1U && m_dc_clk_high_errs == 0U);
+    assert(m_cap_len == 3U && m_cap[0] == 0x12 && m_cap[1] == 0xAB && m_cap[2] == 0xCD);
+    assert(m_cap_dc[0] == 0 && m_cap_dc[1] == 1 && m_cap_dc[2] == 1);
+
+    /* Clear BUSY -> completes cleanly and releases pins */
+    m_busy = 0U;
+    epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
+    assert(sctx.state == EPD_SCR_STATE_COMPLETED && dctx.state == EPD_DIAG_STATE_IDLE);
+    assert(sctx.led_event == EPD_LED_ACTIVITY_DONE_SCR);
+
+    /* WAIT_BUSY timeout test */
+    m_busy = 1U;
+    assert(epd_script_handle_command_with_hal(arm, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    assert(epd_script_handle_command_with_hal(run_phys, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
+    m_tick += 100U;
+    epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
+    assert(sctx.state == EPD_SCR_STATE_ERROR && sctx.last_err == EPD_SCR_ERR_BUSY_TIMEOUT);
+    assert(sctx.led_event == EPD_LED_ACTIVITY_SCR_ERROR && dctx.state == EPD_DIAG_STATE_IDLE);
+
+    /* Disconnect aborts running script and disarms */
+    assert(epd_script_handle_command_with_hal(arm, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    epd_script_on_disconnect_with_hal(&sctx, &dctx, &mock_hal);
+    assert(sctx.arm_active == 0U);
+}
+
+int main(void)
+{
+    test_validation_errors();
+    test_dry_run_zero_phys_calls_and_delay();
+    test_physical_arm_expiry_continuous_cs_and_wait_busy();
+    printf("All epd_script Phase 4 unit tests passed.\n");
+    return 0;
+}

@@ -1,0 +1,1001 @@
+#include "epd_script.h"
+
+#ifndef EPD_SCRIPT_HOST_TEST
+#include "tl_common.h"
+#include "app_config.h"
+#endif
+
+#define SCR_WAIT_NONE  0U
+#define SCR_WAIT_DELAY 1U
+#define SCR_WAIT_BUSY  2U
+
+static uint8_t scr_error(uint8_t *resp, uint8_t max_len, uint8_t code)
+{
+    if (resp == 0 || max_len < 2U) {
+        return 0U;
+    }
+    resp[0] = EPD_DIAG_RSP_ERROR;
+    resp[1] = code;
+    return 2U;
+}
+
+static uint16_t scr_read_u16_le(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static void scr_set_led_event(epd_script_ctx_t *ctx, uint8_t ev)
+{
+    ctx->led_event = ev;
+    ctx->led_event_seq++;
+}
+
+static void scr_disarm(epd_script_ctx_t *ctx)
+{
+    ctx->arm_active = 0U;
+    ctx->arm_script_id = 0U;
+    ctx->arm_start_tick = 0U;
+}
+
+static uint8_t scr_is_running(const epd_script_ctx_t *ctx)
+{
+    return (ctx->state == EPD_SCR_STATE_RUNNING ||
+            ctx->state == EPD_SCR_STATE_WAITING) ? 1U : 0U;
+}
+
+static uint8_t scr_arm_is_valid(
+    epd_script_ctx_t *ctx,
+    const epd_diag_hal_t *hal)
+{
+    if (!ctx->arm_active || ctx->arm_script_id != ctx->script_id) {
+        return 0U;
+    }
+    if (hal->get_tick != 0 && hal->ticks_per_ms != 0U) {
+        uint32_t elapsed = (uint32_t)(hal->get_tick() - ctx->arm_start_tick);
+        uint32_t limit = (uint32_t)(EPD_SCR_ARM_TIMEOUT_MS * hal->ticks_per_ms);
+        if (elapsed >= limit) {
+            scr_disarm(ctx);
+            return 0U;
+        }
+    }
+    return 1U;
+}
+
+static void scr_dry_set_cs(epd_script_ctx_t *ctx, uint8_t lvl)
+{
+    if (ctx->dry_cs && !lvl) {
+        ctx->dry_cs_low_edges++;
+    } else if (!ctx->dry_cs && lvl) {
+        ctx->dry_cs_high_edges++;
+    }
+    ctx->dry_cs = lvl ? 1U : 0U;
+}
+
+static void scr_dry_set_dc(epd_script_ctx_t *ctx, uint8_t lvl)
+{
+    uint8_t norm = lvl ? 1U : 0U;
+    if (norm != ctx->dry_dc) {
+        ctx->dry_dc_changes++;
+    }
+    ctx->dry_dc = norm;
+}
+
+static void scr_dry_write_byte(epd_script_ctx_t *ctx, uint8_t byte)
+{
+    uint8_t mask;
+    for (mask = 0x80U; mask != 0U; mask >>= 1) {
+        ctx->dry_clk = 0U;
+        ctx->dry_mosi = (byte & mask) ? 1U : 0U;
+        ctx->dry_clk = 1U;
+    }
+    ctx->dry_clk = 0U;
+}
+
+static void scr_abort_internal(
+    epd_script_ctx_t *ctx,
+    epd_diag_ctx_t *diag_ctx,
+    const epd_diag_hal_t *hal,
+    uint8_t final_state,
+    uint8_t err_code)
+{
+    if (ctx->run_mode == EPD_SCR_MODE_PHYSICAL && scr_is_running(ctx)) {
+        hal->set_cs(1U);
+        hal->set_clk(0U);
+        hal->release_pins_safe();
+        if (diag_ctx != 0) {
+            diag_ctx->state = EPD_DIAG_STATE_IDLE;
+        }
+    } else if (ctx->run_mode == EPD_SCR_MODE_DRY_RUN) {
+        scr_dry_set_cs(ctx, 1U);
+        ctx->dry_clk = 0U;
+    }
+    ctx->cs_low = 0U;
+    ctx->implicit_cs = 0U;
+    ctx->spi_offset = 0U;
+    ctx->wait_kind = SCR_WAIT_NONE;
+    ctx->state = final_state;
+    ctx->last_err = err_code;
+    ctx->err_offset = ctx->pc;
+    scr_disarm(ctx);
+    if (final_state == EPD_SCR_STATE_ERROR) {
+        scr_set_led_event(ctx, EPD_LED_ACTIVITY_SCR_ERROR);
+    }
+}
+
+/* Standard CRC16-CCITT (poly 0x1021, init 0xFFFF) */
+uint16_t epd_script_crc16(const uint8_t *data, uint16_t len)
+{
+    uint16_t crc = 0xFFFFU;
+    uint16_t i;
+    for (i = 0U; i < len; ++i) {
+        crc ^= (uint16_t)((uint16_t)data[i] << 8);
+        uint8_t b;
+        for (b = 0U; b < 8U; ++b) {
+            if (crc & 0x8000U) {
+                crc = (uint16_t)((crc << 1) ^ 0x1021U);
+            } else {
+                crc = (uint16_t)(crc << 1);
+            }
+        }
+    }
+    return crc;
+}
+
+static uint8_t scr_validate_buffer(
+    const epd_script_ctx_t *ctx,
+    uint8_t *out_inst_count,
+    uint16_t *out_err_off)
+{
+    if (ctx->rx_len != ctx->expected_len || ctx->expected_len == 0U) {
+        *out_err_off = ctx->rx_len;
+        return EPD_SCR_ERR_BAD_LENGTH;
+    }
+    if (ctx->has_crc) {
+        uint16_t crc = epd_script_crc16(ctx->buf, ctx->expected_len);
+        if (crc != ctx->expected_crc) {
+            *out_err_off = 0U;
+            return EPD_SCR_ERR_CRC_MISMATCH;
+        }
+    }
+
+    uint16_t off = 0U;
+    uint8_t cs_low = 0U;
+    uint8_t inst_count = 0U;
+    uint8_t saw_end = 0U;
+
+    while (off < ctx->expected_len) {
+        if ((uint16_t)(off + 2U) > ctx->expected_len) {
+            *out_err_off = off;
+            return EPD_SCR_ERR_TRUNCATED;
+        }
+        uint8_t op = ctx->buf[off];
+        uint8_t len = ctx->buf[off + 1U];
+        if ((uint16_t)(off + 2U + len) > ctx->expected_len) {
+            *out_err_off = off;
+            return EPD_SCR_ERR_TRUNCATED;
+        }
+        if (inst_count >= EPD_SCR_MAX_INST) {
+            *out_err_off = off;
+            return EPD_SCR_ERR_MAX_INST;
+        }
+        const uint8_t *payload = &ctx->buf[off + 2U];
+
+        switch (op) {
+        case EPD_SCR_OP_SPI_CMD:
+        case EPD_SCR_OP_SPI_DATA:
+            if (len == 0U || len > EPD_SCR_MAX_SPI_PER_INST) {
+                *out_err_off = off;
+                return EPD_SCR_ERR_BAD_LENGTH;
+            }
+            break;
+
+        case EPD_SCR_OP_DELAY_MS: {
+            if (len != 2U) {
+                *out_err_off = off;
+                return EPD_SCR_ERR_BAD_LENGTH;
+            }
+            if (cs_low) {
+                *out_err_off = off;
+                return EPD_SCR_ERR_CS_FORBIDDEN;
+            }
+            uint16_t ms = scr_read_u16_le(payload);
+            if (ms > EPD_SCR_MAX_DELAY_MS) {
+                *out_err_off = off;
+                return EPD_SCR_ERR_BAD_LENGTH;
+            }
+            break;
+        }
+
+        case EPD_SCR_OP_SET_RESET:
+            if (len != 1U) {
+                *out_err_off = off;
+                return EPD_SCR_ERR_BAD_LENGTH;
+            }
+            if (cs_low) {
+                *out_err_off = off;
+                return EPD_SCR_ERR_CS_FORBIDDEN;
+            }
+            if (payload[0] != 0U && payload[0] != 1U) {
+                *out_err_off = off;
+                return EPD_DIAG_ERR_INVALID_PARAM;
+            }
+            break;
+
+        case EPD_SCR_OP_WAIT_BUSY: {
+            if (len != 3U) {
+                *out_err_off = off;
+                return EPD_SCR_ERR_BAD_LENGTH;
+            }
+            if (payload[0] != 0U && payload[0] != 1U) {
+                *out_err_off = off;
+                return EPD_DIAG_ERR_INVALID_PARAM;
+            }
+            uint16_t tmo = scr_read_u16_le(&payload[1]);
+            if (tmo == 0U || tmo > EPD_SCR_MAX_BUSY_TIMEOUT_MS) {
+                *out_err_off = off;
+                return EPD_SCR_ERR_BAD_LENGTH;
+            }
+            break;
+        }
+
+        case EPD_SCR_OP_CS_BEGIN:
+            if (len != 0U) {
+                *out_err_off = off;
+                return EPD_SCR_ERR_BAD_LENGTH;
+            }
+            if (cs_low) {
+                *out_err_off = off;
+                return EPD_SCR_ERR_CS_BALANCE;
+            }
+            cs_low = 1U;
+            break;
+
+        case EPD_SCR_OP_CS_END:
+            if (len != 0U) {
+                *out_err_off = off;
+                return EPD_SCR_ERR_BAD_LENGTH;
+            }
+            if (!cs_low) {
+                *out_err_off = off;
+                return EPD_SCR_ERR_CS_BALANCE;
+            }
+            cs_low = 0U;
+            break;
+
+        case EPD_SCR_OP_END:
+            if (len != 0U) {
+                *out_err_off = off;
+                return EPD_SCR_ERR_BAD_LENGTH;
+            }
+            if (cs_low) {
+                *out_err_off = off;
+                return EPD_SCR_ERR_CS_BALANCE;
+            }
+            if ((uint16_t)(off + 2U) != ctx->expected_len) {
+                *out_err_off = (uint16_t)(off + 2U);
+                return EPD_SCR_ERR_BAD_LENGTH;
+            }
+            saw_end = 1U;
+            break;
+
+        default:
+            *out_err_off = off;
+            return EPD_SCR_ERR_UNKNOWN_OP;
+        }
+
+        inst_count++;
+        off = (uint16_t)(off + 2U + len);
+    }
+
+    if (!saw_end) {
+        *out_err_off = ctx->expected_len;
+        return EPD_SCR_ERR_MISSING_END;
+    }
+
+    *out_inst_count = inst_count;
+    *out_err_off = 0U;
+    return EPD_DIAG_OK;
+}
+
+uint8_t epd_script_is_command(uint8_t opcode)
+{
+    return (opcode >= EPD_SCR_CMD_CAPS && opcode <= EPD_SCR_CMD_CLEAR) ? 1U : 0U;
+}
+
+void epd_script_ctx_init(epd_script_ctx_t *ctx)
+{
+    if (ctx == 0) {
+        return;
+    }
+    ctx->state = EPD_SCR_STATE_EMPTY;
+    ctx->script_id = 0U;
+    ctx->next_script_id = 1U;
+    ctx->run_mode = EPD_SCR_MODE_DRY_RUN;
+    ctx->has_crc = 0U;
+    ctx->expected_crc = 0U;
+    ctx->expected_len = 0U;
+    ctx->rx_len = 0U;
+    scr_disarm(ctx);
+    ctx->cs_low = 0U;
+    ctx->implicit_cs = 0U;
+    ctx->spi_offset = 0U;
+    ctx->inst_done = 0U;
+    ctx->inst_total = 0U;
+    ctx->last_err = EPD_DIAG_OK;
+    ctx->wait_kind = SCR_WAIT_NONE;
+    ctx->wait_expected = 0U;
+    ctx->dry_busy_sim = 0U;
+    ctx->last_busy_level = 0U;
+    ctx->busy_was_simulated = 0U;
+    ctx->pc = 0U;
+    ctx->err_offset = 0U;
+    ctx->spi_bytes_sent = 0U;
+    ctx->run_start_tick = 0U;
+    ctx->wait_start_tick = 0U;
+    ctx->wait_timeout_ticks = 0U;
+    ctx->dry_cs = 1U;
+    ctx->dry_dc = 0U;
+    ctx->dry_clk = 0U;
+    ctx->dry_mosi = 0U;
+    ctx->dry_reset = 1U;
+    ctx->dry_cs_low_edges = 0U;
+    ctx->dry_cs_high_edges = 0U;
+    ctx->dry_dc_changes = 0U;
+    ctx->led_event = EPD_LED_ACTIVITY_NONE;
+    ctx->led_event_seq = 0U;
+}
+
+uint8_t epd_script_ctx_blocks_resources(const epd_script_ctx_t *ctx)
+{
+    if (ctx == 0) {
+        return 0U;
+    }
+    return scr_is_running(ctx);
+}
+
+uint8_t epd_script_ctx_get_led_activity(const epd_script_ctx_t *ctx, uint8_t *event_seq)
+{
+    if (ctx == 0) {
+        if (event_seq != 0) {
+            *event_seq = 0U;
+        }
+        return EPD_LED_ACTIVITY_NONE;
+    }
+    if (event_seq != 0) {
+        *event_seq = ctx->led_event_seq;
+    }
+    if (scr_is_running(ctx)) {
+        return (ctx->run_mode == EPD_SCR_MODE_PHYSICAL)
+            ? EPD_LED_ACTIVITY_EXEC_SCR_PHYS
+            : EPD_LED_ACTIVITY_EXEC_DRY;
+    }
+    return ctx->led_event;
+}
+
+uint8_t epd_script_handle_command_with_hal(
+    const uint8_t *req,
+    uint16_t req_len,
+    uint8_t *resp,
+    uint8_t resp_max_len,
+    epd_script_ctx_t *ctx,
+    epd_diag_ctx_t *diag_ctx,
+    const epd_diag_hal_t *hal)
+{
+    if (req == 0 || resp == 0 || ctx == 0 || hal == 0 || resp_max_len < 2U) {
+        return 0U;
+    }
+    if (req_len == 0U) {
+        return scr_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
+    }
+
+    uint8_t cmd = req[0];
+
+    switch (cmd) {
+    case EPD_SCR_CMD_CAPS: {
+        if (req_len != 1U) {
+            return scr_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
+        }
+        if (resp_max_len < 12U) {
+            return 0U;
+        }
+        resp[0] = EPD_SCR_RSP_CAPS;
+        resp[1] = EPD_SCR_VERSION;
+        resp[2] = (uint8_t)(EPD_SCR_BUF_CAP & 0xFFU);
+        resp[3] = (uint8_t)((EPD_SCR_BUF_CAP >> 8) & 0xFFU);
+        resp[4] = EPD_SCR_MAX_APPEND;
+        resp[5] = EPD_SCR_MAX_INST;
+        resp[6] = EPD_SCR_MAX_SPI_PER_TICK;
+        resp[7] = (uint8_t)(EPD_SCR_MAX_DELAY_MS & 0xFFU);
+        resp[8] = (uint8_t)((EPD_SCR_MAX_DELAY_MS >> 8) & 0xFFU);
+        resp[9] = (uint8_t)(EPD_SCR_MAX_BUSY_TIMEOUT_MS & 0xFFU);
+        resp[10] = (uint8_t)((EPD_SCR_MAX_BUSY_TIMEOUT_MS >> 8) & 0xFFU);
+        resp[11] = (uint8_t)(EPD_SCR_CAP_DRY_RUN | EPD_SCR_CAP_CRC16 | EPD_SCR_CAP_EXPLICIT_ARM);
+        return 12U;
+    }
+
+    case EPD_SCR_CMD_BEGIN: {
+        if (req_len != 3U && req_len != 5U) {
+            return scr_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
+        }
+        if (scr_is_running(ctx)) {
+            return scr_error(resp, resp_max_len, EPD_SCR_ERR_BUSY);
+        }
+        uint16_t total_len = scr_read_u16_le(&req[1]);
+        if (total_len == 0U || total_len > EPD_SCR_BUF_CAP) {
+            return scr_error(resp, resp_max_len, EPD_SCR_ERR_BAD_LENGTH);
+        }
+        if (resp_max_len < 4U) {
+            return 0U;
+        }
+        ctx->script_id = ctx->next_script_id++;
+        if (ctx->next_script_id == 0U) {
+            ctx->next_script_id = 1U;
+        }
+        ctx->expected_len = total_len;
+        ctx->rx_len = 0U;
+        if (req_len == 5U) {
+            ctx->has_crc = 1U;
+            ctx->expected_crc = scr_read_u16_le(&req[3]);
+        } else {
+            ctx->has_crc = 0U;
+            ctx->expected_crc = 0U;
+        }
+        ctx->state = EPD_SCR_STATE_UPLOADING;
+        ctx->inst_total = 0U;
+        ctx->inst_done = 0U;
+        ctx->pc = 0U;
+        ctx->err_offset = 0U;
+        ctx->last_err = EPD_DIAG_OK;
+        ctx->spi_bytes_sent = 0U;
+        ctx->busy_was_simulated = 0U;
+        scr_disarm(ctx);
+
+        resp[0] = EPD_SCR_RSP_BEGIN;
+        resp[1] = ctx->script_id;
+        resp[2] = ctx->state;
+        resp[3] = EPD_DIAG_OK;
+        return 4U;
+    }
+
+    case EPD_SCR_CMD_APPEND: {
+        if (req_len < 6U) {
+            return scr_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
+        }
+        if (scr_is_running(ctx)) {
+            return scr_error(resp, resp_max_len, EPD_SCR_ERR_BUSY);
+        }
+        uint8_t sid = req[1];
+        uint16_t off = scr_read_u16_le(&req[2]);
+        uint8_t len = req[4];
+        if (sid != ctx->script_id ||
+            (ctx->state != EPD_SCR_STATE_UPLOADING &&
+             ctx->state != EPD_SCR_STATE_VALIDATED)) {
+            return scr_error(resp, resp_max_len, EPD_SCR_ERR_BAD_ID);
+        }
+        if (len == 0U || len > EPD_SCR_MAX_APPEND ||
+            req_len != (uint16_t)(5U + len)) {
+            return scr_error(resp, resp_max_len, EPD_SCR_ERR_BAD_LENGTH);
+        }
+        /* Idempotent retry of the immediately preceding packet. */
+        if ((uint16_t)(off + len) == ctx->rx_len && off < ctx->rx_len) {
+            uint8_t i;
+            uint8_t same = 1U;
+            for (i = 0U; i < len; ++i) {
+                if (ctx->buf[off + i] != req[5U + i]) {
+                    same = 0U;
+                    break;
+                }
+            }
+            if (!same) {
+                return scr_error(resp, resp_max_len, EPD_SCR_ERR_BAD_OFFSET);
+            }
+        } else if (off != ctx->rx_len ||
+                   (uint16_t)(off + len) > ctx->expected_len) {
+            return scr_error(resp, resp_max_len, EPD_SCR_ERR_BAD_OFFSET);
+        } else {
+            uint8_t i;
+            for (i = 0U; i < len; ++i) {
+                ctx->buf[off + i] = req[5U + i];
+            }
+            ctx->rx_len = (uint16_t)(off + len);
+            /* Any modification invalidates validation and expires physical arming. */
+            ctx->state = EPD_SCR_STATE_UPLOADING;
+            ctx->inst_total = 0U;
+            scr_disarm(ctx);
+        }
+        if (resp_max_len < 6U) {
+            return 0U;
+        }
+        resp[0] = EPD_SCR_RSP_APPEND;
+        resp[1] = ctx->script_id;
+        resp[2] = (uint8_t)(ctx->rx_len & 0xFFU);
+        resp[3] = (uint8_t)((ctx->rx_len >> 8) & 0xFFU);
+        resp[4] = ctx->state;
+        resp[5] = EPD_DIAG_OK;
+        return 6U;
+    }
+
+    case EPD_SCR_CMD_VALIDATE: {
+        if (req_len != 2U) {
+            return scr_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
+        }
+        if (scr_is_running(ctx)) {
+            return scr_error(resp, resp_max_len, EPD_SCR_ERR_BUSY);
+        }
+        if (req[1] != ctx->script_id || ctx->script_id == 0U) {
+            return scr_error(resp, resp_max_len, EPD_SCR_ERR_BAD_ID);
+        }
+        uint8_t inst_count = 0U;
+        uint16_t err_off = 0U;
+        uint8_t err = scr_validate_buffer(ctx, &inst_count, &err_off);
+        if (err != EPD_DIAG_OK) {
+            if (resp_max_len < 6U) {
+                return 0U;
+            }
+            ctx->state = EPD_SCR_STATE_ERROR;
+            ctx->last_err = err;
+            ctx->err_offset = err_off;
+            scr_disarm(ctx);
+            resp[0] = EPD_SCR_RSP_VALIDATE;
+            resp[1] = ctx->script_id;
+            resp[2] = ctx->state;
+            resp[3] = (uint8_t)(err_off & 0xFFU);
+            resp[4] = (uint8_t)((err_off >> 8) & 0xFFU);
+            resp[5] = err;
+            return 6U;
+        }
+        if (resp_max_len < 7U) {
+            return 0U;
+        }
+        ctx->state = EPD_SCR_STATE_VALIDATED;
+        ctx->inst_total = inst_count;
+        ctx->last_err = EPD_DIAG_OK;
+        ctx->err_offset = 0U;
+        resp[0] = EPD_SCR_RSP_VALIDATE;
+        resp[1] = ctx->script_id;
+        resp[2] = ctx->state;
+        resp[3] = ctx->inst_total;
+        resp[4] = (uint8_t)(ctx->expected_len & 0xFFU);
+        resp[5] = (uint8_t)((ctx->expected_len >> 8) & 0xFFU);
+        resp[6] = EPD_DIAG_OK;
+        return 7U;
+    }
+
+    case EPD_SCR_CMD_RUN: {
+        if (req_len != 3U) {
+            return scr_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
+        }
+        uint8_t sid = req[1];
+        uint8_t mode = req[2];
+        if (sid != ctx->script_id || ctx->script_id == 0U) {
+            return scr_error(resp, resp_max_len, EPD_SCR_ERR_BAD_ID);
+        }
+        if (mode != EPD_SCR_MODE_DRY_RUN &&
+            mode != EPD_SCR_MODE_PHYSICAL &&
+            mode != EPD_SCR_MODE_ARM_PHYSICAL) {
+            return scr_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_PARAM);
+        }
+        if (scr_is_running(ctx)) {
+            return scr_error(resp, resp_max_len, EPD_SCR_ERR_BUSY);
+        }
+        if (ctx->state != EPD_SCR_STATE_VALIDATED) {
+            return scr_error(resp, resp_max_len, EPD_SCR_ERR_NOT_VALIDATED);
+        }
+
+        if (mode == EPD_SCR_MODE_ARM_PHYSICAL) {
+            if (resp_max_len < 5U) {
+                return 0U;
+            }
+            ctx->arm_active = 1U;
+            ctx->arm_script_id = ctx->script_id;
+            if (hal->get_tick != 0) {
+                ctx->arm_start_tick = hal->get_tick();
+            }
+            resp[0] = EPD_SCR_RSP_RUN;
+            resp[1] = ctx->script_id;
+            resp[2] = ctx->state;
+            resp[3] = mode;
+            resp[4] = EPD_DIAG_OK;
+            return 5U;
+        }
+
+        /* Reject if Phase 2 or Phase 3 currently owns the SPI/GPIO bus. */
+        if (diag_ctx != 0 && epd_diag_ctx_blocks_gpio(diag_ctx)) {
+            return scr_error(resp, resp_max_len, EPD_SCR_ERR_BUSY);
+        }
+
+        if (mode == EPD_SCR_MODE_PHYSICAL) {
+            if (!scr_arm_is_valid(ctx, hal)) {
+                return scr_error(resp, resp_max_len, EPD_SCR_ERR_NOT_ARMED);
+            }
+            scr_disarm(ctx);
+            hal->acquire_pins_safe();
+            if (diag_ctx != 0) {
+                diag_ctx->state = EPD_DIAG_STATE_ACQUIRED;
+            }
+        } else {
+            ctx->dry_cs = 1U;
+            ctx->dry_dc = 0U;
+            ctx->dry_clk = 0U;
+            ctx->dry_mosi = 0U;
+            ctx->dry_reset = 1U;
+            ctx->dry_cs_low_edges = 0U;
+            ctx->dry_cs_high_edges = 0U;
+            ctx->dry_dc_changes = 0U;
+        }
+
+        if (resp_max_len < 5U) {
+            return 0U;
+        }
+        ctx->run_mode = mode;
+        ctx->state = EPD_SCR_STATE_RUNNING;
+        ctx->pc = 0U;
+        ctx->err_offset = 0U;
+        ctx->inst_done = 0U;
+        ctx->spi_bytes_sent = 0U;
+        ctx->spi_offset = 0U;
+        ctx->cs_low = 0U;
+        ctx->implicit_cs = 0U;
+        ctx->wait_kind = SCR_WAIT_NONE;
+        ctx->busy_was_simulated = 0U;
+        ctx->last_err = EPD_DIAG_OK;
+        if (hal->get_tick != 0) {
+            ctx->run_start_tick = hal->get_tick();
+        }
+        resp[0] = EPD_SCR_RSP_RUN;
+        resp[1] = ctx->script_id;
+        resp[2] = ctx->state;
+        resp[3] = ctx->run_mode;
+        resp[4] = EPD_DIAG_OK;
+        return 5U;
+    }
+
+    case EPD_SCR_CMD_STATUS: {
+        if (req_len != 1U) {
+            return scr_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
+        }
+        if (resp_max_len < 11U) {
+            return 0U;
+        }
+        uint8_t flags = 0U;
+        if (ctx->busy_was_simulated) {
+            flags |= EPD_SCR_FLAG_BUSY_SIMULATED;
+        }
+        if (scr_arm_is_valid(ctx, hal)) {
+            flags |= EPD_SCR_FLAG_PHYS_ARMED;
+        }
+        if (ctx->cs_low) {
+            flags |= EPD_SCR_FLAG_CS_LOW;
+        }
+        if (ctx->last_busy_level) {
+            flags |= EPD_SCR_FLAG_LAST_BUSY_HIGH;
+        }
+        uint16_t report_pc = (ctx->state == EPD_SCR_STATE_ERROR) ? ctx->err_offset : ctx->pc;
+        resp[0] = EPD_SCR_RSP_STATUS;
+        resp[1] = ctx->script_id;
+        resp[2] = ctx->state;
+        resp[3] = ctx->run_mode;
+        resp[4] = (uint8_t)(report_pc & 0xFFU);
+        resp[5] = (uint8_t)((report_pc >> 8) & 0xFFU);
+        resp[6] = ctx->inst_done;
+        resp[7] = (uint8_t)(ctx->spi_bytes_sent & 0xFFU);
+        resp[8] = (uint8_t)((ctx->spi_bytes_sent >> 8) & 0xFFU);
+        resp[9] = ctx->last_err;
+        resp[10] = flags;
+        return 11U;
+    }
+
+    case EPD_SCR_CMD_ABORT: {
+        if (req_len != 1U && req_len != 2U) {
+            return scr_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
+        }
+        if (req_len == 2U && scr_is_running(ctx) && req[1] != ctx->script_id) {
+            return scr_error(resp, resp_max_len, EPD_SCR_ERR_BAD_ID);
+        }
+        if (resp_max_len < 4U) {
+            return 0U;
+        }
+        scr_abort_internal(ctx, diag_ctx, hal, EPD_SCR_STATE_ABORTED, EPD_SCR_ERR_ABORTED);
+        resp[0] = EPD_SCR_RSP_ABORT;
+        resp[1] = ctx->script_id;
+        resp[2] = ctx->state;
+        resp[3] = EPD_DIAG_OK;
+        return 4U;
+    }
+
+    case EPD_SCR_CMD_CLEAR: {
+        if (req_len != 1U) {
+            return scr_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
+        }
+        if (scr_is_running(ctx)) {
+            return scr_error(resp, resp_max_len, EPD_SCR_ERR_BUSY);
+        }
+        if (resp_max_len < 3U) {
+            return 0U;
+        }
+        epd_script_ctx_init(ctx);
+        resp[0] = EPD_SCR_RSP_CLEAR;
+        resp[1] = ctx->state;
+        resp[2] = EPD_DIAG_OK;
+        return 3U;
+    }
+
+    default:
+        return scr_error(resp, resp_max_len, EPD_DIAG_ERR_UNKNOWN_CMD);
+    }
+}
+
+void epd_script_process_with_hal(
+    epd_script_ctx_t *ctx,
+    epd_diag_ctx_t *diag_ctx,
+    const epd_diag_hal_t *hal)
+{
+    if (ctx == 0 || hal == 0 || !scr_is_running(ctx)) {
+        return;
+    }
+
+    uint8_t is_dry = (ctx->run_mode == EPD_SCR_MODE_DRY_RUN) ? 1U : 0U;
+
+    /* Global execution timeout */
+    if (hal->get_tick != 0 && hal->ticks_per_ms != 0U) {
+        uint32_t elapsed = (uint32_t)(hal->get_tick() - ctx->run_start_tick);
+        uint32_t limit = (uint32_t)(EPD_SCR_GLOBAL_TIMEOUT_MS * hal->ticks_per_ms);
+        if (elapsed >= limit) {
+            scr_abort_internal(ctx, diag_ctx, hal, EPD_SCR_STATE_ERROR, EPD_SCR_ERR_GLOBAL_TIMEOUT);
+            return;
+        }
+    }
+
+    /* Handle active DELAY_MS or WAIT_BUSY yield */
+    if (ctx->wait_kind == SCR_WAIT_DELAY) {
+        if (hal->get_tick == 0 || hal->ticks_per_ms == 0U ||
+            (uint32_t)(hal->get_tick() - ctx->wait_start_tick) >= ctx->wait_timeout_ticks) {
+            uint8_t len = ctx->buf[ctx->pc + 1U];
+            ctx->wait_kind = SCR_WAIT_NONE;
+            ctx->state = EPD_SCR_STATE_RUNNING;
+            ctx->inst_done++;
+            ctx->pc = (uint16_t)(ctx->pc + 2U + len);
+        } else {
+            return;
+        }
+    } else if (ctx->wait_kind == SCR_WAIT_BUSY) {
+        uint8_t lvl = is_dry ? (ctx->dry_busy_sim ? 1U : 0U) : (hal->read_busy() ? 1U : 0U);
+        if (is_dry) {
+            ctx->busy_was_simulated = 1U;
+        }
+        ctx->last_busy_level = lvl;
+        if (lvl == ctx->wait_expected) {
+            uint8_t len = ctx->buf[ctx->pc + 1U];
+            ctx->wait_kind = SCR_WAIT_NONE;
+            ctx->state = EPD_SCR_STATE_RUNNING;
+            ctx->inst_done++;
+            ctx->pc = (uint16_t)(ctx->pc + 2U + len);
+        } else if (hal->get_tick != 0 && hal->ticks_per_ms != 0U &&
+                   (uint32_t)(hal->get_tick() - ctx->wait_start_tick) >= ctx->wait_timeout_ticks) {
+            scr_abort_internal(ctx, diag_ctx, hal, EPD_SCR_STATE_ERROR, EPD_SCR_ERR_BUSY_TIMEOUT);
+            return;
+        } else {
+            return;
+        }
+    }
+
+    /* Execute instructions up to SPI byte budget per main_loop() iteration. */
+    uint8_t spi_budget = EPD_SCR_MAX_SPI_PER_TICK;
+    while (spi_budget > 0U && ctx->pc < ctx->expected_len && ctx->state == EPD_SCR_STATE_RUNNING) {
+        uint8_t op = ctx->buf[ctx->pc];
+        uint8_t len = ctx->buf[ctx->pc + 1U];
+        const uint8_t *payload = &ctx->buf[ctx->pc + 2U];
+
+        switch (op) {
+        case EPD_SCR_OP_CS_BEGIN:
+            if (is_dry) {
+                ctx->dry_clk = 0U;
+                scr_dry_set_cs(ctx, 0U);
+            } else {
+                hal->set_clk(0U);
+                hal->set_cs(0U);
+            }
+            ctx->cs_low = 1U;
+            ctx->implicit_cs = 0U;
+            ctx->inst_done++;
+            ctx->pc = (uint16_t)(ctx->pc + 2U);
+            break;
+
+        case EPD_SCR_OP_CS_END:
+            if (is_dry) {
+                ctx->dry_clk = 0U;
+                scr_dry_set_cs(ctx, 1U);
+            } else {
+                hal->set_clk(0U);
+                hal->set_cs(1U);
+            }
+            ctx->cs_low = 0U;
+            ctx->implicit_cs = 0U;
+            ctx->inst_done++;
+            ctx->pc = (uint16_t)(ctx->pc + 2U);
+            break;
+
+        case EPD_SCR_OP_SPI_CMD:
+        case EPD_SCR_OP_SPI_DATA: {
+            uint8_t dc = (op == EPD_SCR_OP_SPI_DATA) ? 1U : 0U;
+            if (ctx->spi_offset == 0U) {
+                if (is_dry) {
+                    ctx->dry_clk = 0U;
+                    scr_dry_set_dc(ctx, dc);
+                    if (!ctx->cs_low) {
+                        scr_dry_set_cs(ctx, 0U);
+                        ctx->cs_low = 1U;
+                        ctx->implicit_cs = 1U;
+                    }
+                } else {
+                    hal->set_clk(0U);
+                    hal->set_dc(dc);
+                    if (!ctx->cs_low) {
+                        hal->set_cs(0U);
+                        ctx->cs_low = 1U;
+                        ctx->implicit_cs = 1U;
+                    }
+                }
+            }
+            while (spi_budget > 0U && ctx->spi_offset < len) {
+                uint8_t b = payload[ctx->spi_offset];
+                if (is_dry) {
+                    scr_dry_write_byte(ctx, b);
+                } else {
+                    epd_diag_spi_write_byte_phys(b, diag_ctx, hal);
+                }
+                ctx->spi_offset++;
+                ctx->spi_bytes_sent++;
+                spi_budget--;
+            }
+            if (ctx->spi_offset >= len) {
+                if (ctx->implicit_cs) {
+                    if (is_dry) {
+                        ctx->dry_clk = 0U;
+                        scr_dry_set_cs(ctx, 1U);
+                    } else {
+                        hal->set_clk(0U);
+                        hal->set_cs(1U);
+                    }
+                    ctx->cs_low = 0U;
+                    ctx->implicit_cs = 0U;
+                }
+                ctx->spi_offset = 0U;
+                ctx->inst_done++;
+                ctx->pc = (uint16_t)(ctx->pc + 2U + len);
+            }
+            break;
+        }
+
+        case EPD_SCR_OP_SET_RESET:
+            if (is_dry) {
+                ctx->dry_reset = payload[0] ? 1U : 0U;
+            } else {
+                hal->set_reset(payload[0] ? 1U : 0U);
+            }
+            ctx->inst_done++;
+            ctx->pc = (uint16_t)(ctx->pc + 2U + len);
+            break;
+
+        case EPD_SCR_OP_DELAY_MS: {
+            uint16_t ms = scr_read_u16_le(payload);
+            if (ms == 0U || hal->get_tick == 0 || hal->ticks_per_ms == 0U) {
+                ctx->inst_done++;
+                ctx->pc = (uint16_t)(ctx->pc + 2U + len);
+            } else {
+                ctx->wait_kind = SCR_WAIT_DELAY;
+                ctx->wait_start_tick = hal->get_tick();
+                ctx->wait_timeout_ticks = (uint32_t)ms * hal->ticks_per_ms;
+                ctx->state = EPD_SCR_STATE_WAITING;
+                return;
+            }
+            break;
+        }
+
+        case EPD_SCR_OP_WAIT_BUSY: {
+            uint8_t exp = payload[0];
+            uint16_t tmo_ms = scr_read_u16_le(&payload[1]);
+            uint8_t lvl = is_dry ? (ctx->dry_busy_sim ? 1U : 0U) : (hal->read_busy() ? 1U : 0U);
+            if (is_dry) {
+                ctx->busy_was_simulated = 1U;
+            }
+            ctx->last_busy_level = lvl;
+            if (lvl == exp) {
+                ctx->inst_done++;
+                ctx->pc = (uint16_t)(ctx->pc + 2U + len);
+            } else {
+                ctx->wait_kind = SCR_WAIT_BUSY;
+                ctx->wait_expected = exp;
+                ctx->wait_start_tick = (hal->get_tick != 0) ? hal->get_tick() : 0U;
+                ctx->wait_timeout_ticks = (uint32_t)tmo_ms * hal->ticks_per_ms;
+                ctx->state = EPD_SCR_STATE_WAITING;
+                return;
+            }
+            break;
+        }
+
+        case EPD_SCR_OP_END:
+            if (!is_dry) {
+                hal->set_cs(1U);
+                hal->set_clk(0U);
+                hal->release_pins_safe();
+                if (diag_ctx != 0) {
+                    diag_ctx->state = EPD_DIAG_STATE_IDLE;
+                }
+            } else {
+                scr_dry_set_cs(ctx, 1U);
+                ctx->dry_clk = 0U;
+            }
+            ctx->cs_low = 0U;
+            ctx->implicit_cs = 0U;
+            ctx->inst_done++;
+            ctx->pc = (uint16_t)(ctx->pc + 2U);
+            ctx->state = EPD_SCR_STATE_COMPLETED;
+            ctx->last_err = EPD_DIAG_OK;
+            scr_set_led_event(ctx, EPD_LED_ACTIVITY_DONE_SCR);
+            return;
+
+        default:
+            scr_abort_internal(ctx, diag_ctx, hal, EPD_SCR_STATE_ERROR, EPD_SCR_ERR_UNKNOWN_OP);
+            return;
+        }
+    }
+}
+
+void epd_script_on_disconnect_with_hal(
+    epd_script_ctx_t *ctx,
+    epd_diag_ctx_t *diag_ctx,
+    const epd_diag_hal_t *hal)
+{
+    if (ctx == 0 || hal == 0) {
+        return;
+    }
+    scr_disarm(ctx);
+    if (scr_is_running(ctx)) {
+        scr_abort_internal(ctx, diag_ctx, hal, EPD_SCR_STATE_ABORTED, EPD_SCR_ERR_ABORTED);
+    }
+}
+
+#ifndef EPD_SCRIPT_HOST_TEST
+
+RAM static epd_script_ctx_t epd_script_ctx;
+
+void epd_script_init(void)
+{
+    epd_script_ctx_init(&epd_script_ctx);
+}
+
+uint8_t epd_script_blocks_resources(void)
+{
+    return epd_script_ctx_blocks_resources(&epd_script_ctx);
+}
+
+uint8_t epd_script_get_led_activity(uint8_t *event_seq)
+{
+    return epd_script_ctx_get_led_activity(&epd_script_ctx, event_seq);
+}
+
+_attribute_ram_code_ uint8_t epd_script_handle_command(
+    const uint8_t *req,
+    uint16_t req_len,
+    uint8_t *resp,
+    uint8_t resp_max_len)
+{
+    return epd_script_handle_command_with_hal(
+        req, req_len, resp, resp_max_len,
+        &epd_script_ctx, epd_diag_get_ctx(), epd_diag_get_hal());
+}
+
+_attribute_ram_code_ void epd_script_process(void)
+{
+    epd_script_process_with_hal(
+        &epd_script_ctx, epd_diag_get_ctx(), epd_diag_get_hal());
+}
+
+_attribute_ram_code_ void epd_script_on_disconnect(void)
+{
+    epd_script_on_disconnect_with_hal(
+        &epd_script_ctx, epd_diag_get_ctx(), epd_diag_get_hal());
+}
+
+#endif /* EPD_SCRIPT_HOST_TEST */

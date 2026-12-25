@@ -12,6 +12,7 @@
 #include "ble.h"
 #include "cmd_parser.h"
 #include "epd_diag.h"
+#include "epd_script.h"
 #include "flash.h"
 #include "gpio_diag.h"
 
@@ -64,6 +65,7 @@ _attribute_ram_code_ void ble_disconnect_callback(uint8_t e, uint8_t *p, int n)
 {
 	ble_connected = 0;
 	ota_started = 0;
+	epd_script_on_disconnect();
 	epd_diag_on_disconnect();
 	ble_diag_reset();
 	diag_reset_subscription();
@@ -244,6 +246,9 @@ _attribute_ram_code_ int diag_command_write(void *p)
             data, len, diag_response, (uint8_t)sizeof(diag_response));
     } else if (epd_diag_is_command(data[0])) {
         diag_response_len = epd_diag_handle_command(
+            data, len, diag_response, (uint8_t)sizeof(diag_response));
+    } else if (epd_script_is_command(data[0])) {
+        diag_response_len = epd_script_handle_command(
             data, len, diag_response, (uint8_t)sizeof(diag_response));
     } else {
         diag_response[0] = 0xff;

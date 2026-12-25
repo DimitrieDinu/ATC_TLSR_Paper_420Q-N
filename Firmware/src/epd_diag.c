@@ -5,6 +5,7 @@
 #include "app_config.h"
 #include "drivers.h"
 #include "drivers/8258/gpio_8258.h"
+#include "epd_script.h"
 #include "gpio_diag.h"
 
 /*
@@ -136,6 +137,14 @@ static void epd_diag_dry_run_write_byte_msb(epd_diag_ctx_t *ctx, uint8_t byte)
     }
     ctx->dry_clk = 0U;
     ctx->dry_bytes++;
+}
+
+void epd_diag_spi_write_byte_phys(
+    uint8_t byte,
+    const epd_diag_ctx_t *ctx,
+    const epd_diag_hal_t *hal)
+{
+    epd_diag_spi_write_byte_msb(byte, ctx, hal);
 }
 
 static void epd_diag_tx_abort_internal(
@@ -887,7 +896,17 @@ uint8_t epd_diag_is_acquired(void)
 
 uint8_t epd_diag_blocks_gpio(void)
 {
-    return epd_diag_ctx_blocks_gpio(&epd_diag_ctx);
+    return (epd_diag_ctx_blocks_gpio(&epd_diag_ctx) || epd_script_blocks_resources()) ? 1U : 0U;
+}
+
+epd_diag_ctx_t *epd_diag_get_ctx(void)
+{
+    return &epd_diag_ctx;
+}
+
+const epd_diag_hal_t *epd_diag_get_hal(void)
+{
+    return &telink_epd_hal;
 }
 
 uint8_t epd_diag_get_led_activity(uint8_t *event_seq)
@@ -901,6 +920,17 @@ _attribute_ram_code_ uint8_t epd_diag_handle_command(
     uint8_t *resp,
     uint8_t resp_max_len)
 {
+    /* Block conflicting Phase 2/3 ops while a script owns the execution resource. */
+    if (epd_script_blocks_resources() && req != 0 && req_len >= 1U) {
+        uint8_t op = req[0];
+        if (op == EPD_DIAG_CMD_ACQUIRE || op == EPD_DIAG_CMD_QUEUE_SPI ||
+            op == EPD_DIAG_CMD_SET_RESET || op == EPD_DIAG_CMD_RELEASE ||
+            op == EPD_TX_CMD_BEGIN || op == EPD_TX_CMD_APPEND ||
+            op == EPD_TX_CMD_COMMIT || op == EPD_TX_CMD_ABORT ||
+            op == EPD_TX_CMD_SET_TIMING) {
+            return epd_diag_error(resp, resp_max_len, EPD_SCR_ERR_BUSY);
+        }
+    }
     return epd_diag_handle_command_with_hal(
         req, req_len, resp, resp_max_len, &epd_diag_ctx, &telink_epd_hal);
 }

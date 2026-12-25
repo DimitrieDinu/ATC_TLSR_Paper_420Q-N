@@ -5,6 +5,7 @@
 #include "stack/ble/ble.h"
 #include "ble.h"
 #include "epd_diag.h"
+#include "epd_script.h"
 #include "gpio_diag.h"
 #include "led.h"
 
@@ -15,6 +16,7 @@ _attribute_ram_code_ void user_init_normal(void)
     init_led();
     gpio_diag_init();
     epd_diag_init();
+    epd_script_init();
     init_ble();
 }
 
@@ -30,6 +32,7 @@ _attribute_ram_code_ void main_loop(void)
     // Service the BLE stack every iteration. Never block here.
     blt_sdk_main_loop();
     epd_diag_process();
+    epd_script_process();
     ble_diag_process();
     led_status_process();
 }
