@@ -7,16 +7,7 @@
 #include "app_config.h"
 #include "main.h"
 #include "app.h"
-#include "battery.h"
 #include "ble.h"
-#include "cmd_parser.h"
-#include "epd.h"
-#include "flash.h"
-#include "i2c.h"
-#include "led.h"
-#include "nfc.h"
-#include "ota.h"
-#include "uart.h"
 
 _attribute_ram_code_ __attribute__((optimize("-Os"))) void irq_handler(void)
 {
@@ -36,17 +27,11 @@ _attribute_ram_code_ int main (void)    //must run in ramcode
 	clock_init(SYS_CLK_24M_Crystal);
 #endif
 	blc_app_loadCustomizedParameters();
-	
-    init_led();
-	init_uart();
-	init_i2c();
-		
-	if( deepRetWakeUp ){
+    // Do not touch tag GPIOs until its pinout is verified.
+if( deepRetWakeUp ){
 		user_init_deepRetn ();
-		printf("\r\n\r\n\r\nBooting deep\r\n\r\n\r\n\r\n");
 	}
 	else{
-		printf("\r\n\r\n\r\nBooting\r\n\r\n\r\n\r\n");
 		user_init_normal ();
 	}	
     irq_enable();
