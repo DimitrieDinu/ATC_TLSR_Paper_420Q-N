@@ -652,8 +652,8 @@ static void test_phase5a_failure_restores_gpio_and_dry_run(void)
 
     /* Dry-run split-CS must produce two clean CS pulses with no HAL calls. */
     uint8_t r_split_dry[] = {0x27, 1, EPD_DIAG_TYPE_DATA, EPD_TX_MODE_DRY_RUN, 0x40U, EPD_DIAG_READ_CS_SPLIT};
-    uint16_t low_before = ctx.dry_cs_low_edges;
-    uint16_t high_before = ctx.dry_cs_high_edges;
+    uint32_t low_before = ctx.dry_cs_low_edges;
+    uint32_t high_before = ctx.dry_cs_high_edges;
     len = epd_diag_handle_command_with_hal(r_split_dry, 6, resp, sizeof(resp), &ctx, &mock_hal);
     assert(len == 5 && resp[0] == 0xA7 && resp[2] == EPD_TX_MODE_DRY_RUN);
     assert(ctx.dry_cs_low_edges == low_before + 2U);
