@@ -4,6 +4,7 @@
 #include "drivers.h"
 #include "stack/ble/ble.h"
 #include "ble.h"
+#include "gpio_diag.h"
 #include "led.h"
 
 // BLE-only diagnostic build: no EPD, NFC, I2C, UART or settings-flash initialization.
@@ -11,6 +12,7 @@ _attribute_ram_code_ void user_init_normal(void)
 {
     random_generator_init();
     init_led();
+    gpio_diag_init();
     init_ble();
 }
 

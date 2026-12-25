@@ -12,6 +12,7 @@
 #include "ble.h"
 #include "cmd_parser.h"
 #include "flash.h"
+#include "gpio_diag.h"
 
 RAM uint8_t ble_connected = 0;
 RAM uint8_t ota_started = 0;
@@ -202,11 +203,12 @@ _attribute_ram_code_ void ble_send_battery(uint8_t value)
 }
 
 /*
- * Minimal diagnostic transport, revision 1.
+ * Diagnostic transport, revision 2 (BLE + Phase 1 GPIO diagnostics).
  * Write 0x01 to RxTx (UUID 0x1f1f) -> notification [0x81, 'P','O','N','G'].
  * Write [0x02, bytes...] (up to 18 bytes) -> [0x82, same bytes...].
- * Invalid commands -> [0xff]. Responses require CCC notifications enabled.
- * One pending response at a time; no hardware or flash access.
+ * Write [0x10..0x13, ...] -> GPIO diagnostic response or [0xff, error_code].
+ * Invalid commands -> [0xff, error_code]. Responses require CCC notifications enabled.
+ * One pending response at a time; no EPD/NFC/flash access.
  */
 RAM uint8_t diag_response[20];
 RAM uint8_t diag_response_len = 0;
@@ -232,10 +234,14 @@ _attribute_ram_code_ int diag_command_write(void *p)
         for (uint16_t i = 1; i < len; ++i) {
             diag_response[i] = data[i];
         }
-        diag_response_len = len;
+        diag_response_len = (uint8_t)len;
+    } else if (gpio_diag_is_command(data[0])) {
+        diag_response_len = gpio_diag_handle_command(
+            data, len, diag_response, (uint8_t)sizeof(diag_response));
     } else {
         diag_response[0] = 0xff;
-        diag_response_len = 1;
+        diag_response[1] = GPIO_DIAG_ERR_UNKNOWN_CMD;
+        diag_response_len = 2;
     }
     return 0;
 }
