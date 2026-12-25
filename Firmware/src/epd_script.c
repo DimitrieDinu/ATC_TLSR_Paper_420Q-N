@@ -998,7 +998,7 @@ void epd_script_process_with_hal(
             }
             ctx->read_len = rx_len;
             ctx->read_valid = 1U;
-            ctx->spi_bytes_sent = (uint16_t)(ctx->spi_bytes_sent + 1U + rx_len);
+            ctx->spi_bytes_sent = (uint16_t)(ctx->spi_bytes_sent + payload[2] + rx_len);
             ctx->inst_done++;
             ctx->pc = (uint16_t)(ctx->pc + 2U + len);
             /* Consume the remaining per-loop budget after the synchronous
