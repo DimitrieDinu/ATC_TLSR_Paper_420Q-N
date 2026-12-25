@@ -76,6 +76,16 @@
 #define EPD_DIAG_CMD_RELEASE          0x25U
 #define EPD_DIAG_CMD_STATUS           0x26U
 #define EPD_DIAG_CMD_READ_SPI         0x27U
+#define EPD_DIAG_CMD_POWER_PB5        0x28U
+
+/* Phase 5B PB5 power-control operations and diagnostic states */
+#define EPD_DIAG_PB5_OP_FLOAT         0x00U
+#define EPD_DIAG_PB5_OP_DRIVE_LOW     0x01U
+#define EPD_DIAG_PB5_OP_QUERY         0x02U
+
+#define EPD_DIAG_PB5_STATE_FLOATING   0x00U
+#define EPD_DIAG_PB5_STATE_DRIVEN_LOW 0x01U
+#define EPD_DIAG_PB5_STATE_UNKNOWN    0x02U
 
 /* Phase 3 request opcodes */
 #define EPD_TX_CMD_CAPS               0x30U
@@ -95,6 +105,7 @@
 #define EPD_DIAG_RSP_RELEASE          0xA5U
 #define EPD_DIAG_RSP_STATUS           0xA6U
 #define EPD_DIAG_RSP_READ_SPI         0xA7U
+#define EPD_DIAG_RSP_POWER_PB5        0xA8U
 
 /* Phase 3 response opcodes */
 #define EPD_TX_RSP_CAPS               0xB0U
@@ -181,6 +192,9 @@ typedef struct {
     /* Read-only LED activity reporting */
     uint8_t led_event;
     uint8_t led_event_seq;
+
+    /* Phase 5B diagnostic PB5 power-control driver state */
+    uint8_t pb5_state;
 } epd_diag_ctx_t;
 
 /* Hardware abstraction for software SPI + control lines (enables host tests). */
@@ -201,9 +215,12 @@ typedef struct {
     void (*set_mosi_input)(void);
     void (*set_mosi_output)(uint8_t level);
     uint8_t (*read_mosi)(void);
+    /* Phase 5B: opt-in PB5 EPD power-control hooks (never driven HIGH). */
+    void (*set_pb5_floating)(void);
+    void (*set_pb5_output_low)(void);
 } epd_diag_hal_t;
 
-/* Returns 1 if opcode is in 0x20..0x27 or 0x30..0x36. */
+/* Returns 1 if opcode is in 0x20..0x28 or 0x30..0x36. */
 uint8_t epd_diag_is_command(uint8_t opcode);
 
 /* Pure protocol + queue + transaction + software SPI engine (host-testable). */

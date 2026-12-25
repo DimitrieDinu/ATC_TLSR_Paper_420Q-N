@@ -13,12 +13,13 @@
  * DO NOT use Telink hardware SPI group B6B7D2D7 (conflicts with PB7 = D/C).
  * DO NOT touch PA7 (SWire), PB4/PD3 (LEDs), PC5 (unverified enable), or NFC pins.
  */
-#define Q420_EPD_CLK    GPIO_PD7
-#define Q420_EPD_MOSI   GPIO_PB6
-#define Q420_EPD_DC     GPIO_PB7
-#define Q420_EPD_RESET  GPIO_PD4
-#define Q420_EPD_BUSY   GPIO_PA1 /* Input only */
-#define Q420_EPD_CS     GPIO_PD2
+#define Q420_EPD_CLK     GPIO_PD7
+#define Q420_EPD_MOSI    GPIO_PB6
+#define Q420_EPD_DC      GPIO_PB7
+#define Q420_EPD_RESET   GPIO_PD4
+#define Q420_EPD_BUSY    GPIO_PA1 /* Input only */
+#define Q420_EPD_CS      GPIO_PD2
+#define Q420_EPD_PWR_PB5 GPIO_PB5 /* Opt-in power-control (active-low in factory) */
 #endif
 
 static uint8_t epd_diag_error(uint8_t *resp, uint8_t resp_max_len, uint8_t code)
@@ -267,6 +268,17 @@ static void epd_diag_dry_run_read_frame(
     epd_diag_dry_run_set_dc(ctx, 0U);
 }
 
+static void epd_diag_release_pb5_if_driven(
+    epd_diag_ctx_t *ctx,
+    const epd_diag_hal_t *hal)
+{
+    if (ctx->pb5_state == EPD_DIAG_PB5_STATE_DRIVEN_LOW &&
+        hal != 0 && hal->set_pb5_floating != 0) {
+        hal->set_pb5_floating();
+    }
+    ctx->pb5_state = EPD_DIAG_PB5_STATE_UNKNOWN;
+}
+
 static void epd_diag_tx_abort_internal(
     epd_diag_ctx_t *ctx,
     const epd_diag_hal_t *hal,
@@ -281,6 +293,7 @@ static void epd_diag_tx_abort_internal(
         hal->set_cs(1U);
         hal->set_clk(0U);
         hal->release_pins_safe();
+        epd_diag_release_pb5_if_driven(ctx, hal);
         ctx->state = EPD_DIAG_STATE_IDLE;
     }
     epd_diag_clear_queue(ctx);
@@ -294,7 +307,7 @@ static void epd_diag_tx_abort_internal(
 
 uint8_t epd_diag_is_command(uint8_t opcode)
 {
-    if (opcode >= EPD_DIAG_CMD_CAPS && opcode <= EPD_DIAG_CMD_READ_SPI) {
+    if (opcode >= EPD_DIAG_CMD_CAPS && opcode <= EPD_DIAG_CMD_POWER_PB5) {
         return 1U;
     }
     if (opcode >= EPD_TX_CMD_CAPS && opcode <= EPD_TX_CMD_SET_TIMING) {
@@ -326,6 +339,7 @@ void epd_diag_ctx_init(epd_diag_ctx_t *ctx)
 
     ctx->led_event = EPD_LED_ACTIVITY_NONE;
     ctx->led_event_seq = 0U;
+    ctx->pb5_state = EPD_DIAG_PB5_STATE_UNKNOWN;
 }
 
 uint8_t epd_diag_ctx_is_acquired(const epd_diag_ctx_t *ctx)
@@ -620,6 +634,56 @@ uint8_t epd_diag_handle_command_with_hal(
             resp[4U + i] = rx_buf[i];
         }
         return (uint8_t)(4U + rx_len);
+    }
+
+    case EPD_DIAG_CMD_POWER_PB5: {
+        /* Request: 28 OP (OP: 00=float, 01=drive LOW, 02=query).
+         * Response: A8 STATUS STATE (00=floating, 01=driven LOW, 02=not acquired/unknown). */
+        if (req_len != 2U) {
+            return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
+        }
+        uint8_t op = req[1];
+        if (op != EPD_DIAG_PB5_OP_FLOAT &&
+            op != EPD_DIAG_PB5_OP_DRIVE_LOW &&
+            op != EPD_DIAG_PB5_OP_QUERY) {
+            return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_PARAM);
+        }
+        if (resp_max_len < 3U) {
+            return 0U;
+        }
+        if (op == EPD_DIAG_PB5_OP_QUERY) {
+            uint8_t reported = epd_diag_ctx_is_acquired(ctx)
+                ? ctx->pb5_state
+                : EPD_DIAG_PB5_STATE_UNKNOWN;
+            resp[0] = EPD_DIAG_RSP_POWER_PB5;
+            resp[1] = EPD_DIAG_OK;
+            resp[2] = reported;
+            return 3U;
+        }
+        if (epd_diag_ctx_tx_is_active(ctx) ||
+            ctx->state == EPD_DIAG_STATE_BUSY || ctx->queue_count > 0U) {
+            return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_TX_BUSY);
+        }
+        if (!epd_diag_ctx_is_acquired(ctx)) {
+            return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_NOT_ACQ);
+        }
+        if (op == EPD_DIAG_PB5_OP_FLOAT) {
+            if (hal->set_pb5_floating == 0) {
+                return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_FORBIDDEN);
+            }
+            hal->set_pb5_floating();
+            ctx->pb5_state = EPD_DIAG_PB5_STATE_FLOATING;
+        } else {
+            if (hal->set_pb5_output_low == 0) {
+                return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_FORBIDDEN);
+            }
+            hal->set_pb5_output_low();
+            ctx->pb5_state = EPD_DIAG_PB5_STATE_DRIVEN_LOW;
+        }
+        resp[0] = EPD_DIAG_RSP_POWER_PB5;
+        resp[1] = EPD_DIAG_OK;
+        resp[2] = ctx->pb5_state;
+        return 3U;
     }
 
     /* ==================== Phase 3 commands (0x30..0x36) ==================== */
@@ -975,10 +1039,13 @@ void epd_diag_force_release_with_hal(epd_diag_ctx_t *ctx, const epd_diag_hal_t *
         return;
     }
     if (epd_diag_ctx_is_acquired(ctx)) {
-        /* Deassert CS before floating the output drivers. */
+        /* Deassert CS before floating the output drivers, then float PB5 if driven. */
         hal->set_cs(1U);
         hal->set_clk(0U);
         hal->release_pins_safe();
+        epd_diag_release_pb5_if_driven(ctx, hal);
+    } else {
+        ctx->pb5_state = EPD_DIAG_PB5_STATE_UNKNOWN;
     }
     epd_diag_clear_queue(ctx);
     ctx->state = EPD_DIAG_STATE_IDLE;
@@ -1073,6 +1140,22 @@ static uint8_t telink_epd_read_mosi(void)
     return gpio_read(Q420_EPD_MOSI) ? 1U : 0U;
 }
 
+static void telink_epd_set_pb5_floating(void)
+{
+    /* Disable output driver first, then configure floating input (never drive HIGH). */
+    telink_set_floating_input(Q420_EPD_PWR_PB5);
+}
+
+static void telink_epd_set_pb5_output_low(void)
+{
+    /* Preload output latch LOW before enabling output driver to avoid any HIGH glitch. */
+    gpio_write(Q420_EPD_PWR_PB5, 0);
+    gpio_set_func(Q420_EPD_PWR_PB5, AS_GPIO);
+    gpio_setup_up_down_resistor(Q420_EPD_PWR_PB5, PM_PIN_UP_DOWN_FLOAT);
+    gpio_set_input_en(Q420_EPD_PWR_PB5, 1);
+    gpio_set_output_en(Q420_EPD_PWR_PB5, 1);
+}
+
 static const epd_diag_hal_t telink_epd_hal = {
     .acquire_pins_safe = telink_epd_acquire_pins_safe,
     .release_pins_safe = telink_epd_release_pins_safe,
@@ -1089,6 +1172,8 @@ static const epd_diag_hal_t telink_epd_hal = {
     .set_mosi_input = telink_epd_set_mosi_input,
     .set_mosi_output = telink_epd_set_mosi_output,
     .read_mosi = telink_epd_read_mosi,
+    .set_pb5_floating = telink_epd_set_pb5_floating,
+    .set_pb5_output_low = telink_epd_set_pb5_output_low,
 };
 
 void epd_diag_init(void)
@@ -1134,6 +1219,8 @@ _attribute_ram_code_ uint8_t epd_diag_handle_command(
         if (op == EPD_DIAG_CMD_ACQUIRE || op == EPD_DIAG_CMD_QUEUE_SPI ||
             op == EPD_DIAG_CMD_SET_RESET || op == EPD_DIAG_CMD_RELEASE ||
             op == EPD_DIAG_CMD_READ_SPI ||
+            (op == EPD_DIAG_CMD_POWER_PB5 &&
+             (req_len < 2U || req[1] != EPD_DIAG_PB5_OP_QUERY)) ||
             op == EPD_TX_CMD_BEGIN || op == EPD_TX_CMD_APPEND ||
             op == EPD_TX_CMD_COMMIT || op == EPD_TX_CMD_ABORT ||
             op == EPD_TX_CMD_SET_TIMING) {
