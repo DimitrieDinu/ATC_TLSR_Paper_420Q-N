@@ -4,11 +4,13 @@
 #include "drivers.h"
 #include "stack/ble/ble.h"
 #include "ble.h"
+#include "led.h"
 
-// BLE-only diagnostic build: no EPD, NFC, I2C, LED or settings-flash initialization.
+// BLE-only diagnostic build: no EPD, NFC, I2C, UART or settings-flash initialization.
 _attribute_ram_code_ void user_init_normal(void)
 {
     random_generator_init();
+    init_led();
     init_ble();
 }
 
@@ -24,4 +26,5 @@ _attribute_ram_code_ void main_loop(void)
     // Service the BLE stack every iteration. Never block here.
     blt_sdk_main_loop();
     ble_diag_process();
+    led_status_process();
 }
