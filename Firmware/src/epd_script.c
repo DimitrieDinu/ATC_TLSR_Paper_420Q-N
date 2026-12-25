@@ -3,6 +3,7 @@
 #ifndef EPD_SCRIPT_HOST_TEST
 #include "tl_common.h"
 #include "app_config.h"
+#include "drivers.h"
 #endif
 
 #define SCR_WAIT_NONE  0U
