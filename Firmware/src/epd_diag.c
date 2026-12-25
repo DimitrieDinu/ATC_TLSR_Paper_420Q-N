@@ -30,6 +30,12 @@ static uint8_t epd_diag_error(uint8_t *resp, uint8_t resp_max_len, uint8_t code)
     return 2U;
 }
 
+static void epd_diag_set_led_event(epd_diag_ctx_t *ctx, uint8_t event)
+{
+    ctx->led_event = event;
+    ctx->led_event_seq++;
+}
+
 static void epd_diag_clear_queue(epd_diag_ctx_t *ctx)
 {
     ctx->queue_head = 0U;
@@ -46,6 +52,18 @@ static void epd_diag_clear_tx_buffer(epd_diag_ctx_t *ctx)
     ctx->tx_seg_offset = 0U;
     ctx->tx_total_bytes = 0U;
     ctx->tx_done_bytes = 0U;
+}
+
+static void epd_diag_reset_dry_run_state(epd_diag_ctx_t *ctx)
+{
+    ctx->dry_cs = 1U;
+    ctx->dry_dc = 0U;
+    ctx->dry_clk = 0U;
+    ctx->dry_mosi = 0U;
+    ctx->dry_bytes = 0U;
+    ctx->dry_dc_changes = 0U;
+    ctx->dry_cs_low_edges = 0U;
+    ctx->dry_cs_high_edges = 0U;
 }
 
 static void epd_diag_delay_half(const epd_diag_ctx_t *ctx, const epd_diag_hal_t *hal)
@@ -88,22 +106,61 @@ static void epd_diag_spi_write_byte_msb(
     hal->set_clk(0U);
 }
 
+/* Completely hardware-isolated dry-run byte simulation (zero HAL calls). */
+static void epd_diag_dry_run_set_cs(epd_diag_ctx_t *ctx, uint8_t level)
+{
+    if (ctx->dry_cs && !level) {
+        ctx->dry_cs_low_edges++;
+    } else if (!ctx->dry_cs && level) {
+        ctx->dry_cs_high_edges++;
+    }
+    ctx->dry_cs = level ? 1U : 0U;
+}
+
+static void epd_diag_dry_run_set_dc(epd_diag_ctx_t *ctx, uint8_t level)
+{
+    uint8_t norm = level ? 1U : 0U;
+    if (norm != ctx->dry_dc) {
+        ctx->dry_dc_changes++;
+    }
+    ctx->dry_dc = norm;
+}
+
+static void epd_diag_dry_run_write_byte_msb(epd_diag_ctx_t *ctx, uint8_t byte)
+{
+    uint8_t mask;
+    for (mask = 0x80U; mask != 0U; mask >>= 1) {
+        ctx->dry_clk = 0U;
+        ctx->dry_mosi = (byte & mask) ? 1U : 0U;
+        ctx->dry_clk = 1U;
+    }
+    ctx->dry_clk = 0U;
+    ctx->dry_bytes++;
+}
+
 static void epd_diag_tx_abort_internal(
     epd_diag_ctx_t *ctx,
     const epd_diag_hal_t *hal,
     uint8_t final_tx_state,
     uint8_t err_code)
 {
-    if (epd_diag_ctx_is_acquired(ctx)) {
+    if (ctx->tx_mode == EPD_TX_MODE_DRY_RUN) {
+        /* Dry-run abort NEVER touches physical GPIOs or calls release hooks. */
+        epd_diag_dry_run_set_cs(ctx, 1U);
+        ctx->dry_clk = 0U;
+    } else if (epd_diag_ctx_is_acquired(ctx)) {
         hal->set_cs(1U);
         hal->set_clk(0U);
         hal->release_pins_safe();
+        ctx->state = EPD_DIAG_STATE_IDLE;
     }
     epd_diag_clear_queue(ctx);
     epd_diag_clear_tx_buffer(ctx);
-    ctx->state = EPD_DIAG_STATE_IDLE;
     ctx->tx_state = final_tx_state;
     ctx->tx_last_status = err_code;
+    if (final_tx_state == EPD_TX_STATE_ERROR) {
+        epd_diag_set_led_event(ctx, EPD_LED_ACTIVITY_ERROR);
+    }
 }
 
 uint8_t epd_diag_is_command(uint8_t opcode)
@@ -129,12 +186,17 @@ void epd_diag_ctx_init(epd_diag_ctx_t *ctx)
     epd_diag_clear_queue(ctx);
 
     ctx->tx_state = EPD_TX_STATE_IDLE;
+    ctx->tx_mode = EPD_TX_MODE_PHYSICAL;
     ctx->tx_id = 0U;
     ctx->tx_next_id = 1U;
     ctx->tx_last_status = EPD_DIAG_OK;
     ctx->spi_half_bit_us = EPD_SPI_HALF_BIT_DEFAULT_US;
     ctx->tx_last_tick = 0U;
     epd_diag_clear_tx_buffer(ctx);
+    epd_diag_reset_dry_run_state(ctx);
+
+    ctx->led_event = EPD_LED_ACTIVITY_NONE;
+    ctx->led_event_seq = 0U;
 }
 
 uint8_t epd_diag_ctx_is_acquired(const epd_diag_ctx_t *ctx)
@@ -154,6 +216,36 @@ uint8_t epd_diag_ctx_tx_is_active(const epd_diag_ctx_t *ctx)
     return (ctx->tx_state == EPD_TX_STATE_STAGING ||
             ctx->tx_state == EPD_TX_STATE_ACCEPTED ||
             ctx->tx_state == EPD_TX_STATE_EXECUTING) ? 1U : 0U;
+}
+
+uint8_t epd_diag_ctx_blocks_gpio(const epd_diag_ctx_t *ctx)
+{
+    if (ctx == 0) {
+        return 0U;
+    }
+    return (epd_diag_ctx_is_acquired(ctx) || epd_diag_ctx_tx_is_active(ctx)) ? 1U : 0U;
+}
+
+uint8_t epd_diag_ctx_get_led_activity(const epd_diag_ctx_t *ctx, uint8_t *event_seq)
+{
+    if (ctx == 0) {
+        if (event_seq != 0) {
+            *event_seq = 0U;
+        }
+        return EPD_LED_ACTIVITY_NONE;
+    }
+    if (event_seq != 0) {
+        *event_seq = ctx->led_event_seq;
+    }
+    if (ctx->tx_state == EPD_TX_STATE_EXECUTING) {
+        return (ctx->tx_mode == EPD_TX_MODE_DRY_RUN)
+            ? EPD_LED_ACTIVITY_EXEC_DRY
+            : EPD_LED_ACTIVITY_EXEC_PHYS;
+    }
+    if (ctx->state == EPD_DIAG_STATE_BUSY) {
+        return EPD_LED_ACTIVITY_EXEC_PHYS;
+    }
+    return ctx->led_event;
 }
 
 uint8_t epd_diag_handle_command_with_hal(
@@ -195,6 +287,9 @@ uint8_t epd_diag_handle_command_with_hal(
         if (req_len != 1U) {
             return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
         }
+        if (epd_diag_ctx_tx_is_active(ctx)) {
+            return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_TX_BUSY);
+        }
         if (epd_diag_ctx_is_acquired(ctx)) {
             return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_ALREADY_ACQ);
         }
@@ -215,11 +310,11 @@ uint8_t epd_diag_handle_command_with_hal(
         if (req_len < 4U) {
             return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
         }
-        if (!epd_diag_ctx_is_acquired(ctx)) {
-            return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_NOT_ACQ);
-        }
         if (epd_diag_ctx_tx_is_active(ctx)) {
             return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_TX_BUSY);
+        }
+        if (!epd_diag_ctx_is_acquired(ctx)) {
+            return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_NOT_ACQ);
         }
         uint8_t type = req[1];
         uint8_t data_len = req[2];
@@ -275,11 +370,11 @@ uint8_t epd_diag_handle_command_with_hal(
         if (req_len != 2U) {
             return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
         }
-        if (!epd_diag_ctx_is_acquired(ctx)) {
-            return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_NOT_ACQ);
-        }
         if (epd_diag_ctx_tx_is_active(ctx)) {
             return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_TX_BUSY);
+        }
+        if (!epd_diag_ctx_is_acquired(ctx)) {
+            return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_NOT_ACQ);
         }
         uint8_t level = req[1];
         if (level != 0U && level != 1U) {
@@ -299,11 +394,11 @@ uint8_t epd_diag_handle_command_with_hal(
         if (req_len != 1U) {
             return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
         }
-        if (!epd_diag_ctx_is_acquired(ctx)) {
-            return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_NOT_ACQ);
-        }
         if (epd_diag_ctx_tx_is_active(ctx)) {
             return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_TX_BUSY);
+        }
+        if (!epd_diag_ctx_is_acquired(ctx)) {
+            return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_NOT_ACQ);
         }
         if (resp_max_len < 3U) {
             return 0U;
@@ -341,7 +436,7 @@ uint8_t epd_diag_handle_command_with_hal(
         if (req_len != 1U) {
             return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
         }
-        if (resp_max_len < 10U) {
+        if (resp_max_len < 11U) {
             return 0U;
         }
         resp[0] = EPD_TX_RSP_CAPS;
@@ -354,12 +449,20 @@ uint8_t epd_diag_handle_command_with_hal(
         resp[7] = ctx->spi_half_bit_us;
         resp[8] = EPD_SPI_HALF_BIT_MIN_US;
         resp[9] = EPD_SPI_HALF_BIT_MAX_US;
-        return 10U;
+        resp[10] = EPD_TX_CAP_DRY_RUN;
+        return 11U;
     }
 
     case EPD_TX_CMD_BEGIN: {
-        if (req_len != 1U) {
+        if (req_len != 1U && req_len != 2U) {
             return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
+        }
+        uint8_t mode = EPD_TX_MODE_PHYSICAL;
+        if (req_len == 2U) {
+            mode = req[1];
+            if (mode != EPD_TX_MODE_PHYSICAL && mode != EPD_TX_MODE_DRY_RUN) {
+                return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_PARAM);
+            }
         }
         if (epd_diag_ctx_tx_is_active(ctx)) {
             return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_TX_ACTIVE);
@@ -370,11 +473,17 @@ uint8_t epd_diag_handle_command_with_hal(
         if (resp_max_len < 4U) {
             return 0U;
         }
-        if (!epd_diag_ctx_is_acquired(ctx)) {
-            hal->acquire_pins_safe();
-            ctx->state = EPD_DIAG_STATE_ACQUIRED;
+        if (mode == EPD_TX_MODE_PHYSICAL) {
+            if (!epd_diag_ctx_is_acquired(ctx)) {
+                hal->acquire_pins_safe();
+                ctx->state = EPD_DIAG_STATE_ACQUIRED;
+            }
+        } else {
+            /* True hardware-isolated dry-run: never acquire physical pins. */
+            epd_diag_reset_dry_run_state(ctx);
         }
         epd_diag_clear_tx_buffer(ctx);
+        ctx->tx_mode = mode;
         ctx->tx_id = ctx->tx_next_id++;
         if (ctx->tx_next_id == 0U) {
             ctx->tx_next_id = 1U;
@@ -474,9 +583,10 @@ uint8_t epd_diag_handle_command_with_hal(
         if (req_len != 1U) {
             return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
         }
-        if (resp_max_len < 10U) {
+        if (resp_max_len < 11U) {
             return 0U;
         }
+        /* STATUS intentionally does NOT refresh tx_last_tick. */
         resp[0] = EPD_TX_RSP_STATUS;
         resp[1] = ctx->tx_id;
         resp[2] = ctx->tx_state;
@@ -487,7 +597,8 @@ uint8_t epd_diag_handle_command_with_hal(
         resp[7] = (uint8_t)((ctx->tx_done_bytes >> 8) & 0xFFU);
         resp[8] = ctx->tx_last_status;
         resp[9] = ctx->spi_half_bit_us;
-        return 10U;
+        resp[10] = ctx->tx_mode;
+        return 11U;
     }
 
     case EPD_TX_CMD_ABORT: {
@@ -542,7 +653,7 @@ void epd_diag_process_with_hal(epd_diag_ctx_t *ctx, const epd_diag_hal_t *hal)
         return;
     }
 
-    /* Check staging timeout for incomplete Phase 3 uploads. */
+    /* Check staging inactivity timeout (60 s, 32-bit wraparound safe). */
     if (ctx->tx_state == EPD_TX_STATE_STAGING &&
         hal->get_tick != 0 && hal->ticks_per_ms != 0U) {
         uint32_t elapsed = (uint32_t)(hal->get_tick() - ctx->tx_last_tick);
@@ -553,9 +664,11 @@ void epd_diag_process_with_hal(epd_diag_ctx_t *ctx, const epd_diag_hal_t *hal)
         }
     }
 
-    /* Phase 3 continuous-CS transaction execution. */
+    /* Phase 3 continuous-CS transaction execution (dry-run or physical). */
     if (ctx->tx_state == EPD_TX_STATE_ACCEPTED ||
         ctx->tx_state == EPD_TX_STATE_EXECUTING) {
+        uint8_t is_dry = (ctx->tx_mode == EPD_TX_MODE_DRY_RUN) ? 1U : 0U;
+
         if (ctx->tx_state == EPD_TX_STATE_ACCEPTED) {
             if (ctx->tx_seg_count == 0U || ctx->tx_total_bytes == 0U) {
                 epd_diag_tx_abort_internal(ctx, hal, EPD_TX_STATE_ERROR, EPD_DIAG_ERR_TX_BAD_STATE);
@@ -564,22 +677,36 @@ void epd_diag_process_with_hal(epd_diag_ctx_t *ctx, const epd_diag_hal_t *hal)
             ctx->tx_cur_seg = 0U;
             ctx->tx_seg_offset = 0U;
             ctx->tx_done_bytes = 0U;
-            hal->set_clk(0U);
-            hal->set_dc(ctx->tx_segs[0].type == EPD_DIAG_TYPE_DATA ? 1U : 0U);
-            hal->set_cs(0U);
+            if (is_dry) {
+                ctx->dry_clk = 0U;
+                epd_diag_dry_run_set_dc(ctx, ctx->tx_segs[0].type == EPD_DIAG_TYPE_DATA ? 1U : 0U);
+                epd_diag_dry_run_set_cs(ctx, 0U);
+            } else {
+                hal->set_clk(0U);
+                hal->set_dc(ctx->tx_segs[0].type == EPD_DIAG_TYPE_DATA ? 1U : 0U);
+                hal->set_cs(0U);
+            }
             ctx->tx_state = EPD_TX_STATE_EXECUTING;
         }
 
         uint8_t budget = EPD_DIAG_MAX_BYTES_PER_TICK;
         while (budget > 0U && ctx->tx_cur_seg < ctx->tx_seg_count) {
             epd_tx_seg_t *seg = &ctx->tx_segs[ctx->tx_cur_seg];
+            uint8_t byte = ctx->tx_buf[seg->offset + ctx->tx_seg_offset];
             if (ctx->tx_seg_offset == 0U) {
-                /* CLK is guaranteed LOW at segment boundaries. */
-                hal->set_clk(0U);
-                hal->set_dc(seg->type == EPD_DIAG_TYPE_DATA ? 1U : 0U);
+                if (is_dry) {
+                    ctx->dry_clk = 0U;
+                    epd_diag_dry_run_set_dc(ctx, seg->type == EPD_DIAG_TYPE_DATA ? 1U : 0U);
+                } else {
+                    hal->set_clk(0U);
+                    hal->set_dc(seg->type == EPD_DIAG_TYPE_DATA ? 1U : 0U);
+                }
             }
-            epd_diag_spi_write_byte_msb(
-                ctx->tx_buf[seg->offset + ctx->tx_seg_offset], ctx, hal);
+            if (is_dry) {
+                epd_diag_dry_run_write_byte_msb(ctx, byte);
+            } else {
+                epd_diag_spi_write_byte_msb(byte, ctx, hal);
+            }
             ctx->tx_seg_offset++;
             ctx->tx_done_bytes++;
             budget--;
@@ -590,8 +717,15 @@ void epd_diag_process_with_hal(epd_diag_ctx_t *ctx, const epd_diag_hal_t *hal)
         }
 
         if (ctx->tx_cur_seg >= ctx->tx_seg_count) {
-            hal->set_clk(0U);
-            hal->set_cs(1U);
+            if (is_dry) {
+                ctx->dry_clk = 0U;
+                epd_diag_dry_run_set_cs(ctx, 1U);
+                epd_diag_set_led_event(ctx, EPD_LED_ACTIVITY_DONE_DRY);
+            } else {
+                hal->set_clk(0U);
+                hal->set_cs(1U);
+                epd_diag_set_led_event(ctx, EPD_LED_ACTIVITY_DONE_PHYS);
+            }
             ctx->tx_state = EPD_TX_STATE_COMPLETED;
             ctx->tx_last_status = EPD_DIAG_OK;
         }
@@ -633,6 +767,7 @@ void epd_diag_process_with_hal(epd_diag_ctx_t *ctx, const epd_diag_hal_t *hal)
         ctx->queue_count--;
         ctx->completed_jobs++;
         ctx->last_status = EPD_DIAG_OK;
+        epd_diag_set_led_event(ctx, EPD_LED_ACTIVITY_DONE_PHYS);
         if (ctx->queue_count == 0U) {
             ctx->state = EPD_DIAG_STATE_ACQUIRED;
         }
@@ -748,6 +883,16 @@ void epd_diag_init(void)
 uint8_t epd_diag_is_acquired(void)
 {
     return epd_diag_ctx_is_acquired(&epd_diag_ctx);
+}
+
+uint8_t epd_diag_blocks_gpio(void)
+{
+    return epd_diag_ctx_blocks_gpio(&epd_diag_ctx);
+}
+
+uint8_t epd_diag_get_led_activity(uint8_t *event_seq)
+{
+    return epd_diag_ctx_get_led_activity(&epd_diag_ctx, event_seq);
 }
 
 _attribute_ram_code_ uint8_t epd_diag_handle_command(

@@ -260,8 +260,9 @@ _attribute_ram_code_ uint8_t gpio_diag_handle_command(
     uint8_t *resp,
     uint8_t resp_max_len)
 {
-    /* Reject conflicting mode/write requests while EPD/SPI diagnostics own the bus. */
-    if (epd_diag_is_acquired() && req != 0 && req_len >= 2U) {
+    /* Reject conflicting mode/write requests while EPD/SPI diagnostics own the bus
+     * or while a dry-run transaction is active. */
+    if (epd_diag_blocks_gpio() && req != 0 && req_len >= 2U) {
         uint8_t cmd = req[0];
         uint8_t pin_id = req[1];
         if ((cmd == GPIO_DIAG_CMD_SET_MODE || cmd == GPIO_DIAG_CMD_WRITE) &&

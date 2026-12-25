@@ -17,7 +17,14 @@
 #define EPD_TX_BUF_CAP                256U
 #define EPD_TX_MAX_SEGMENTS           16U
 #define EPD_TX_MAX_APPEND             16U  /* 20 - 4 header bytes (cmd, tx_id, type, len) */
-#define EPD_TX_STAGE_TIMEOUT_MS       10000U
+#define EPD_TX_STAGE_TIMEOUT_MS       60000U
+
+/* Phase 3 transaction execution modes */
+#define EPD_TX_MODE_PHYSICAL          0U
+#define EPD_TX_MODE_DRY_RUN           1U
+
+/* Phase 3 capability flags (appended byte 10 of B0 response) */
+#define EPD_TX_CAP_DRY_RUN            0x01U
 
 /* Software SPI timing limits (half-bit delay in microseconds, Mode 0 MSB-first) */
 #define EPD_SPI_HALF_BIT_DEFAULT_US   5U
@@ -45,6 +52,14 @@
 #define EPD_TX_STATE_COMPLETED        4U
 #define EPD_TX_STATE_ABORTED          5U
 #define EPD_TX_STATE_ERROR            6U
+
+/* Read-only LED activity hints exported by epd_diag */
+#define EPD_LED_ACTIVITY_NONE         0U
+#define EPD_LED_ACTIVITY_EXEC_PHYS    1U
+#define EPD_LED_ACTIVITY_EXEC_DRY     2U
+#define EPD_LED_ACTIVITY_DONE_PHYS    3U
+#define EPD_LED_ACTIVITY_DONE_DRY     4U
+#define EPD_LED_ACTIVITY_ERROR        5U
 
 /* Phase 2 request opcodes */
 #define EPD_DIAG_CMD_CAPS             0x20U
@@ -130,6 +145,7 @@ typedef struct {
 
     /* Phase 3 transaction state */
     uint8_t tx_state;
+    uint8_t tx_mode;
     uint8_t tx_id;
     uint8_t tx_next_id;
     uint8_t tx_last_status;
@@ -142,6 +158,20 @@ typedef struct {
     uint32_t tx_last_tick;
     epd_tx_seg_t tx_segs[EPD_TX_MAX_SEGMENTS];
     uint8_t tx_buf[EPD_TX_BUF_CAP];
+
+    /* Isolated dry-run simulation state (zero physical pin access) */
+    uint8_t dry_cs;
+    uint8_t dry_dc;
+    uint8_t dry_clk;
+    uint8_t dry_mosi;
+    uint32_t dry_bytes;
+    uint32_t dry_dc_changes;
+    uint32_t dry_cs_low_edges;
+    uint32_t dry_cs_high_edges;
+
+    /* Read-only LED activity reporting */
+    uint8_t led_event;
+    uint8_t led_event_seq;
 } epd_diag_ctx_t;
 
 /* Hardware abstraction for software SPI + control lines (enables host tests). */
@@ -167,6 +197,8 @@ uint8_t epd_diag_is_command(uint8_t opcode);
 void epd_diag_ctx_init(epd_diag_ctx_t *ctx);
 uint8_t epd_diag_ctx_is_acquired(const epd_diag_ctx_t *ctx);
 uint8_t epd_diag_ctx_tx_is_active(const epd_diag_ctx_t *ctx);
+uint8_t epd_diag_ctx_blocks_gpio(const epd_diag_ctx_t *ctx);
+uint8_t epd_diag_ctx_get_led_activity(const epd_diag_ctx_t *ctx, uint8_t *event_seq);
 uint8_t epd_diag_handle_command_with_hal(
     const uint8_t *req,
     uint16_t req_len,
@@ -180,6 +212,8 @@ void epd_diag_force_release_with_hal(epd_diag_ctx_t *ctx, const epd_diag_hal_t *
 /* Target-side API (uses Telink 8258 GPIO driver, software SPI mode 0). */
 void epd_diag_init(void);
 uint8_t epd_diag_is_acquired(void);
+uint8_t epd_diag_blocks_gpio(void);
+uint8_t epd_diag_get_led_activity(uint8_t *event_seq);
 uint8_t epd_diag_handle_command(
     const uint8_t *req,
     uint16_t req_len,
