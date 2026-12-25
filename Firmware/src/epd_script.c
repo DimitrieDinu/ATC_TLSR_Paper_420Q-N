@@ -121,6 +121,7 @@ static void scr_abort_internal(
     ctx->read_valid = 0U;
     ctx->read_len = 0U;
     ctx->read_simulated = 0U;
+    ctx->read_has_observation = 0U;
     ctx->last_err = err_code;
     ctx->err_offset = ctx->pc;
     scr_disarm(ctx);
@@ -340,7 +341,7 @@ static uint8_t scr_validate_buffer(
 
 uint8_t epd_script_is_command(uint8_t opcode)
 {
-    return (opcode >= EPD_SCR_CMD_CAPS && opcode <= EPD_SCR_CMD_READ_RESULT) ? 1U : 0U;
+    return (opcode >= EPD_SCR_CMD_CAPS && opcode <= EPD_SCR_CMD_READ_OBSERVE) ? 1U : 0U;
 }
 
 void epd_script_ctx_init(epd_script_ctx_t *ctx)
@@ -374,6 +375,8 @@ void epd_script_ctx_init(epd_script_ctx_t *ctx)
     ctx->read_valid = 0U;
     ctx->read_len = 0U;
     ctx->read_simulated = 0U;
+    ctx->read_has_observation = 0U;
+    ctx->read_framing = 0U;
     ctx->run_start_tick = 0U;
     ctx->wait_start_tick = 0U;
     ctx->wait_timeout_ticks = 0U;
@@ -454,7 +457,7 @@ uint8_t epd_script_handle_command_with_hal(
         resp[8] = (uint8_t)((EPD_SCR_MAX_DELAY_MS >> 8) & 0xFFU);
         resp[9] = (uint8_t)(EPD_SCR_MAX_BUSY_TIMEOUT_MS & 0xFFU);
         resp[10] = (uint8_t)((EPD_SCR_MAX_BUSY_TIMEOUT_MS >> 8) & 0xFFU);
-        resp[11] = (uint8_t)(EPD_SCR_CAP_DRY_RUN | EPD_SCR_CAP_CRC16 | EPD_SCR_CAP_EXPLICIT_ARM | EPD_SCR_CAP_PB5_SCRIPT | EPD_SCR_CAP_INLINE_READ);
+        resp[11] = (uint8_t)(EPD_SCR_CAP_DRY_RUN | EPD_SCR_CAP_CRC16 | EPD_SCR_CAP_EXPLICIT_ARM | EPD_SCR_CAP_PB5_SCRIPT | EPD_SCR_CAP_INLINE_READ | EPD_SCR_CAP_READ_OBSERVE);
         return 12U;
     }
 
@@ -495,6 +498,8 @@ uint8_t epd_script_handle_command_with_hal(
         ctx->read_valid = 0U;
         ctx->read_len = 0U;
         ctx->read_simulated = 0U;
+        ctx->read_has_observation = 0U;
+        ctx->read_framing = 0U;
         ctx->busy_was_simulated = 0U;
         scr_disarm(ctx);
 
@@ -707,6 +712,8 @@ uint8_t epd_script_handle_command_with_hal(
         ctx->read_valid = 0U;
         ctx->read_len = 0U;
         ctx->read_simulated = 0U;
+        ctx->read_has_observation = 0U;
+        ctx->read_framing = 0U;
         ctx->spi_offset = 0U;
         ctx->cs_low = 0U;
         ctx->implicit_cs = 0U;
@@ -780,6 +787,39 @@ uint8_t epd_script_handle_command_with_hal(
         resp[2] = ctx->state;
         resp[3] = EPD_DIAG_OK;
         return 4U;
+    }
+
+    case EPD_SCR_CMD_READ_OBSERVE: {
+        /* Read-only GPIO sample metadata:
+         * C9 SID STATE MODE VALID FRAMING PRE POST ONES TRANSITIONS.
+         * Values FF indicate unavailable measurements. */
+        if (req_len != 2U) {
+            return scr_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
+        }
+        if (ctx->script_id == 0U || req[1] != ctx->script_id) {
+            return scr_error(resp, resp_max_len, EPD_SCR_ERR_BAD_ID);
+        }
+        if (scr_is_running(ctx)) {
+            return scr_error(resp, resp_max_len, EPD_SCR_ERR_BUSY);
+        }
+        if (resp_max_len < 10U) {
+            return 0U;
+        }
+        resp[0] = EPD_SCR_RSP_READ_OBSERVE;
+        resp[1] = ctx->script_id;
+        resp[2] = ctx->state;
+        resp[3] = ctx->run_mode;
+        resp[4] = ctx->read_has_observation;
+        resp[5] = ctx->read_framing;
+        resp[6] = ctx->read_has_observation ?
+            ctx->read_observation.sda_before_clocks : 0xFFU;
+        resp[7] = ctx->read_has_observation ?
+            ctx->read_observation.sda_after_clocks : 0xFFU;
+        resp[8] = ctx->read_has_observation ?
+            ctx->read_observation.ones_count : 0U;
+        resp[9] = ctx->read_has_observation ?
+            ctx->read_observation.transitions : 0U;
+        return 10U;
     }
 
     case EPD_SCR_CMD_READ_RESULT: {
@@ -988,9 +1028,10 @@ void epd_script_process_with_hal(
                 }
                 ctx->read_simulated = 1U;
             } else {
-                uint8_t err = epd_diag_spi_read_frame_phys(
+                uint8_t err = epd_diag_spi_read_frame_phys_observed(
                     payload[2], payload[3], payload[1], rx_len,
-                    payload[4], ctx->read_buf, diag_ctx, hal);
+                    payload[4], ctx->read_buf, diag_ctx, hal,
+                    &ctx->read_observation);
                 if (err != EPD_DIAG_OK) {
                     ctx->read_valid = 0U;
                     ctx->read_len = 0U;
@@ -1000,6 +1041,8 @@ void epd_script_process_with_hal(
                 }
                 ctx->read_simulated = 0U;
             }
+            ctx->read_has_observation = is_dry ? 0U : 1U;
+            ctx->read_framing = payload[4];
             ctx->read_len = rx_len;
             ctx->read_valid = 1U;
             ctx->spi_bytes_sent = (uint16_t)(ctx->spi_bytes_sent + payload[2] + rx_len);
