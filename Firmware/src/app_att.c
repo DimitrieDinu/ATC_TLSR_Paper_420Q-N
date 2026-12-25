@@ -136,7 +136,7 @@ static const u8 my_tempCharVal[5] = {
 
 //// OTA attribute values
 static const u8 my_OtaCharVal[5] = {
-	CHAR_PROP_NOTIFY | CHAR_PROP_WRITE,
+	CHAR_PROP_READ,
 	U16_LO(OTA_CMD_OUT_DP_H), U16_HI(OTA_CMD_OUT_DP_H),
 	U16_LO(0x331f), U16_HI(0x331f)
 };
@@ -150,7 +150,7 @@ static const u8 my_RxTxCharVal[5] = {
 
 //// EPD_BLE attribute values
 static const u8 my_EPD_BLECharVal[19] = {
-	CHAR_PROP_READ | CHAR_PROP_WRITE,
+	CHAR_PROP_READ,
 	U16_LO(EPD_BLE_CMD_OUT_DP_H), U16_HI(EPD_BLE_CMD_OUT_DP_H),
 	EPD_BLE_CHAR_UUID,
 };
@@ -187,18 +187,18 @@ static const attribute_t my_Attributes[] = {
 	// OTA
 	{4,ATT_PERMISSIONS_READ, 2,2,(u8*)(&my_primaryServiceUUID), 	(u8*)(&my_OtaServiceUUID), 0},
 	{0,ATT_PERMISSIONS_READ, 2, sizeof(my_OtaCharVal),(u8*)(&my_characterUUID), (u8*)(my_OtaCharVal), 0},				//prop
-	{0,ATT_PERMISSIONS_WRITE, 2,sizeof(my_OtaData),(u8*)(&my_OtaUUID),	(&my_OtaData), &otaWritePre},			//value
+	{0,ATT_PERMISSIONS_READ, 2,sizeof(my_OtaData),(u8*)(&my_OtaUUID),	(&my_OtaData), 0},			//value
 	{0,ATT_PERMISSIONS_RDWR,2,sizeof(my_OtaCCC),(u8*)(&clientCharacterCfgUUID), 	(u8*)(my_OtaCCC), 0},	//value
 	////////////////////////////////////// RxTx ////////////////////////////////////////////////////
 	// RxTx Communication
 	{4,ATT_PERMISSIONS_READ, 2,2,(u8*)(&my_primaryServiceUUID), 	(u8*)(&my_RxTx_ServiceUUID), 0},
 	{0,ATT_PERMISSIONS_READ, 2, sizeof(my_RxTxCharVal),(u8*)(&my_characterUUID), (u8*)(my_RxTxCharVal), 0},				//prop
-	{0,ATT_PERMISSIONS_WRITE, 2,sizeof(my_RxTx_Data),(u8*)(&my_RxTxUUID),	(&my_RxTx_Data), &RxTxWrite},			//value
+	{0,ATT_PERMISSIONS_WRITE, 2,sizeof(my_RxTx_Data),(u8*)(&my_RxTxUUID),	(&my_RxTx_Data), &diag_command_write},			//value
 	{0,ATT_PERMISSIONS_RDWR,2,sizeof(RxTxValueInCCC),(u8*)(&clientCharacterCfgUUID), 	(u8*)(RxTxValueInCCC), 0},	//value
 	////////////////////////////////////// EPD_BLE ////////////////////////////////////////////////////
 	{3,ATT_PERMISSIONS_READ, 2, 16,(u8*)(&my_primaryServiceUUID), (u8*)(&my_EPD_BLE_ServiceUUID), 0},
 	{0,ATT_PERMISSIONS_READ, 2, sizeof(my_EPD_BLECharVal), (u8*)(&my_characterUUID), (u8*)(my_EPD_BLECharVal), 0},
-	{0,ATT_PERMISSIONS_WRITE, 16, sizeof(my_EPD_BLE_Data), (u8*)(&my_EPD_BLEUUID),	(&my_EPD_BLE_Data), (att_readwrite_callback_t) &epd_ble_handle_write},
+	{0,ATT_PERMISSIONS_READ, 16, sizeof(my_EPD_BLE_Data), (u8*)(&my_EPD_BLEUUID),	(&my_EPD_BLE_Data), 0},
 };
 
 void my_att_init(void)
@@ -207,3 +207,15 @@ void my_att_init(void)
 }
 
 
+
+// Only send notifications after the client subscribes (CCC bit 0).
+int diag_notifications_enabled(void)
+{
+    return (RxTxValueInCCC[0] & 1) != 0;
+}
+
+void diag_reset_subscription(void)
+{
+    RxTxValueInCCC[0] = 0;
+    RxTxValueInCCC[1] = 0;
+}
