@@ -9,6 +9,8 @@
 /* Phase 2 bounded limits (20-byte ATT payload buffer) */
 #define EPD_DIAG_MAX_DATA_LEN         17U  /* 20 - 3 header bytes (cmd, type, len) */
 #define EPD_DIAG_MAX_READ_LEN         8U   /* Max bytes per 0x27 SPI readback request */
+#define EPD_DIAG_READ_CS_CONTINUOUS    0U   /* Keep CS asserted across command/read */
+#define EPD_DIAG_READ_CS_SPLIT         1U   /* Release CS after command, then read */
 #define EPD_DIAG_MAX_BYTES_PER_TICK   4U   /* Max bytes clocked per main_loop() call */
 #define EPD_DIAG_QUEUE_CAP            4U   /* Max queued CS-framed transactions */
 
@@ -227,12 +229,14 @@ void epd_diag_spi_write_byte_phys(
     const epd_diag_hal_t *hal);
 
 /* Shared software SPI bounded read frame (optional cmd byte + 1..8 rx bytes).
- * Guarantees CLK=0, MOSI restored to output, and CS=HIGH on all exit paths. */
+ * framing controls command/read CS boundary, and requires a command for split CS.
+ * Guarantees CLK=0, CS=HIGH, D/C=LOW, and MOSI restored to output on completion. */
 uint8_t epd_diag_spi_read_frame_phys(
     uint8_t has_cmd,
     uint8_t cmd_byte,
     uint8_t dc,
     uint8_t rx_len,
+    uint8_t framing,
     uint8_t *out_buf,
     const epd_diag_ctx_t *ctx,
     const epd_diag_hal_t *hal);
