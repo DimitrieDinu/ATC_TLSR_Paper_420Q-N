@@ -13,6 +13,8 @@
 static uint8_t m_cs, m_dc, m_clk, m_mosi, m_rst, m_busy;
 static uint32_t m_tick;
 static uint32_t m_phys_calls;
+static uint32_t m_pb5_low_calls, m_pb5_float_calls, m_rel_seq, m_pb5_float_seq, m_seq;
+static uint8_t m_pb5_low;
 static uint32_t m_cs_low_edges, m_cs_high_edges;
 static uint32_t m_dc_clk_high_errs;
 static uint8_t m_cap[MAX_CAP];
@@ -25,6 +27,8 @@ static void reset_mock(void)
     m_cs = 1U; m_dc = 0U; m_clk = 0U; m_mosi = 0U; m_rst = 1U; m_busy = 0U;
     m_tick = 100U;
     m_phys_calls = 0U;
+    m_pb5_low_calls = m_pb5_float_calls = m_rel_seq = m_pb5_float_seq = m_seq = 0U;
+    m_pb5_low = 0U;
     m_cs_low_edges = 0U; m_cs_high_edges = 0U;
     m_dc_clk_high_errs = 0U;
     m_cap_len = 0U; m_shreg = 0U; m_shbits = 0U; m_prev_clk = 0U;
@@ -33,7 +37,9 @@ static void reset_mock(void)
 }
 
 static void h_acq(void) { m_phys_calls++; m_cs = 1U; m_rst = 1U; m_clk = 0U; m_prev_clk = 0U; }
-static void h_rel(void) { m_phys_calls++; }
+static void h_rel(void) { m_phys_calls++; m_rel_seq = ++m_seq; }
+static void h_pb5_low(void) { m_phys_calls++; m_pb5_low_calls++; m_pb5_low = 1U; ++m_seq; }
+static void h_pb5_float(void) { m_phys_calls++; m_pb5_float_calls++; m_pb5_low = 0U; m_pb5_float_seq = ++m_seq; }
 static void h_cs(uint8_t l)
 {
     m_phys_calls++;
@@ -84,6 +90,8 @@ static const epd_diag_hal_t mock_hal = {
     .delay_half_bit_us = h_dly_us,
     .get_tick = h_tick,
     .ticks_per_ms = 1U,
+    .set_pb5_floating = h_pb5_float,
+    .set_pb5_output_low = h_pb5_low,
 };
 
 static uint8_t upload_script(
@@ -346,12 +354,138 @@ static void test_abort_only_while_active(void)
     assert(sctx.pc == finished_pc && sctx.inst_done == finished_instructions);
 }
 
+
+static void test_phase5c_pb5_validation_and_dry_run(void)
+{
+    epd_script_ctx_t sctx;
+    epd_diag_ctx_t dctx;
+    uint8_t resp[20];
+    epd_script_ctx_init(&sctx);
+    epd_diag_ctx_init(&dctx);
+    reset_mock();
+
+    const uint8_t bad_level[] = {EPD_SCR_OP_SET_PB5, 1, 2, EPD_SCR_OP_END, 0};
+    uint8_t sid = upload_script(&sctx, &dctx, bad_level, sizeof(bad_level), 0);
+    uint8_t validate[] = {EPD_SCR_CMD_VALIDATE, sid};
+    assert(epd_script_handle_command_with_hal(validate, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 6);
+    assert(resp[5] == EPD_DIAG_ERR_INVALID_PARAM);
+
+    const uint8_t bad_cs[] = {EPD_SCR_OP_CS_BEGIN, 0,
+        EPD_SCR_OP_SET_PB5, 1, EPD_DIAG_PB5_OP_DRIVE_LOW,
+        EPD_SCR_OP_CS_END, 0, EPD_SCR_OP_END, 0};
+    sid = upload_script(&sctx, &dctx, bad_cs, sizeof(bad_cs), 0);
+    validate[1] = sid;
+    assert(epd_script_handle_command_with_hal(validate, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 6);
+    assert(resp[5] == EPD_SCR_ERR_CS_FORBIDDEN);
+
+    const uint8_t init_only[] = {
+        EPD_SCR_OP_SET_PB5, 1, EPD_DIAG_PB5_OP_DRIVE_LOW,
+        EPD_SCR_OP_DELAY_MS, 2, 10, 0,
+        EPD_SCR_OP_SET_RESET, 1, 0,
+        EPD_SCR_OP_SET_RESET, 1, 1,
+        EPD_SCR_OP_SPI_CMD, 1, 0x41,
+        EPD_SCR_OP_SPI_DATA, 1, 0x00,
+        EPD_SCR_OP_SET_PB5, 1, EPD_DIAG_PB5_OP_FLOAT,
+        EPD_SCR_OP_END, 0
+    };
+    sid = upload_script(&sctx, &dctx, init_only, sizeof(init_only), 1);
+    validate[1] = sid;
+    assert(epd_script_handle_command_with_hal(validate, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 7);
+    assert(resp[3] == 8U);
+    uint8_t run[] = {EPD_SCR_CMD_RUN, sid, EPD_SCR_MODE_DRY_RUN};
+    assert(epd_script_handle_command_with_hal(run, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
+    assert(sctx.state == EPD_SCR_STATE_WAITING && m_phys_calls == 0U);
+    m_tick += 10U;
+    for (uint8_t i = 0; i < 10 && sctx.state != EPD_SCR_STATE_COMPLETED; ++i) {
+        epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
+    }
+    assert(sctx.state == EPD_SCR_STATE_COMPLETED);
+    assert(sctx.dry_pb5 == EPD_DIAG_PB5_STATE_FLOATING);
+    assert(m_pb5_low_calls == 0U && m_pb5_float_calls == 0U && m_phys_calls == 0U);
+}
+
+static void test_phase5c_pb5_physical_cleanup(void)
+{
+    epd_script_ctx_t sctx;
+    epd_diag_ctx_t dctx;
+    uint8_t resp[20];
+    epd_script_ctx_init(&sctx);
+    epd_diag_ctx_init(&dctx);
+    reset_mock();
+
+    const uint8_t success[] = {
+        EPD_SCR_OP_SET_PB5, 1, EPD_DIAG_PB5_OP_DRIVE_LOW,
+        EPD_SCR_OP_SPI_CMD, 1, 0x41,
+        EPD_SCR_OP_END, 0
+    };
+    uint8_t sid = upload_script(&sctx, &dctx, success, sizeof(success), 1);
+    uint8_t validate[] = {EPD_SCR_CMD_VALIDATE, sid};
+    uint8_t arm[] = {EPD_SCR_CMD_RUN, sid, EPD_SCR_MODE_ARM_PHYSICAL};
+    uint8_t run[] = {EPD_SCR_CMD_RUN, sid, EPD_SCR_MODE_PHYSICAL};
+    assert(epd_script_handle_command_with_hal(validate, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 7);
+    assert(epd_script_handle_command_with_hal(run, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 2);
+    assert(resp[1] == EPD_SCR_ERR_NOT_ARMED);
+    assert(epd_script_handle_command_with_hal(arm, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    assert(epd_script_handle_command_with_hal(run, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    for (uint8_t i = 0; i < 10 && sctx.state != EPD_SCR_STATE_COMPLETED; ++i) {
+        epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
+    }
+    assert(sctx.state == EPD_SCR_STATE_COMPLETED && dctx.state == EPD_DIAG_STATE_IDLE);
+    assert(m_pb5_low_calls == 1U && m_pb5_float_calls == 1U && m_pb5_low == 0U);
+    assert(m_rel_seq > 0U && m_pb5_float_seq > m_rel_seq);
+    assert(dctx.pb5_state == EPD_DIAG_PB5_STATE_UNKNOWN);
+
+    const uint8_t waiting[] = {
+        EPD_SCR_OP_SET_PB5, 1, EPD_DIAG_PB5_OP_DRIVE_LOW,
+        EPD_SCR_OP_WAIT_BUSY, 3, 1, 10, 0,
+        EPD_SCR_OP_END, 0
+    };
+    reset_mock();
+    sid = upload_script(&sctx, &dctx, waiting, sizeof(waiting), 0);
+    validate[1] = arm[1] = run[1] = sid;
+    assert(epd_script_handle_command_with_hal(validate, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 7);
+    assert(epd_script_handle_command_with_hal(arm, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    assert(epd_script_handle_command_with_hal(run, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
+    assert(sctx.state == EPD_SCR_STATE_WAITING && m_pb5_low == 1U);
+    m_tick += 10U;
+    epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
+    assert(sctx.state == EPD_SCR_STATE_ERROR && sctx.last_err == EPD_SCR_ERR_BUSY_TIMEOUT);
+    assert(m_pb5_float_calls == 1U && m_pb5_low == 0U && dctx.state == EPD_DIAG_STATE_IDLE);
+
+    reset_mock();
+    sid = upload_script(&sctx, &dctx, waiting, sizeof(waiting), 0);
+    validate[1] = arm[1] = run[1] = sid;
+    assert(epd_script_handle_command_with_hal(validate, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 7);
+    assert(epd_script_handle_command_with_hal(arm, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    assert(epd_script_handle_command_with_hal(run, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
+    assert(m_pb5_low == 1U);
+    epd_script_on_disconnect_with_hal(&sctx, &dctx, &mock_hal);
+    assert(sctx.state == EPD_SCR_STATE_ABORTED && m_pb5_low == 0U);
+    assert(m_pb5_float_calls == 1U && dctx.state == EPD_DIAG_STATE_IDLE);
+
+    /* A PB5 script must not touch GPIOs when a necessary HAL callback is missing. */
+    epd_diag_hal_t missing = mock_hal;
+    missing.set_pb5_output_low = 0;
+    reset_mock();
+    sid = upload_script(&sctx, &dctx, success, sizeof(success), 0);
+    validate[1] = arm[1] = run[1] = sid;
+    assert(epd_script_handle_command_with_hal(validate, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 7);
+    assert(epd_script_handle_command_with_hal(arm, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    assert(epd_script_handle_command_with_hal(run, 3, resp, sizeof(resp), &sctx, &dctx, &missing) == 2);
+    assert(resp[1] == EPD_DIAG_ERR_FORBIDDEN && m_phys_calls == 0U);
+}
+
 int main(void)
 {
     test_validation_errors();
     test_dry_run_zero_phys_calls_and_delay();
     test_physical_arm_expiry_continuous_cs_and_wait_busy();
     test_abort_only_while_active();
-    printf("All epd_script Phase 4 unit tests passed.\n");
+    test_phase5c_pb5_validation_and_dry_run();
+    test_phase5c_pb5_physical_cleanup();
+    printf("All epd_script Phase 4 + Phase 5C unit tests passed.\n");
     return 0;
 }
