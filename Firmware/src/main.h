@@ -20,6 +20,11 @@
 #define RXD 		GPIO_PA0
 #define TXD			GPIO_PB1
 
+/*
+ * LEGACY Stellar MN@ E31H EPD pinout (retained only so unused legacy drivers
+ * in project.mk keep compiling). Do NOT use these in Hanshow 420Q-N code;
+ * use Q420_EPD_* in epd_diag.c and gpio_diag.c instead.
+ */
 #define EPD_RESET 	GPIO_PD4
 #define EPD_DC 		GPIO_PD7
 #define EPD_BUSY 	GPIO_PA1

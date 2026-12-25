@@ -11,6 +11,7 @@
 
 #include "ble.h"
 #include "cmd_parser.h"
+#include "epd_diag.h"
 #include "flash.h"
 #include "gpio_diag.h"
 
@@ -63,6 +64,7 @@ _attribute_ram_code_ void ble_disconnect_callback(uint8_t e, uint8_t *p, int n)
 {
 	ble_connected = 0;
 	ota_started = 0;
+	epd_diag_on_disconnect();
 	ble_diag_reset();
 	diag_reset_subscription();
 	bls_ll_setAdvEnable(1);
@@ -203,12 +205,13 @@ _attribute_ram_code_ void ble_send_battery(uint8_t value)
 }
 
 /*
- * Diagnostic transport, revision 2 (BLE + Phase 1 GPIO diagnostics).
+ * Diagnostic transport, revision 3 (BLE + Phase 1 GPIO + Phase 2 software SPI).
  * Write 0x01 to RxTx (UUID 0x1f1f) -> notification [0x81, 'P','O','N','G'].
  * Write [0x02, bytes...] (up to 18 bytes) -> [0x82, same bytes...].
  * Write [0x10..0x13, ...] -> GPIO diagnostic response or [0xff, error_code].
+ * Write [0x20..0x26, ...] -> EPD/SPI diagnostic response or [0xff, error_code].
  * Invalid commands -> [0xff, error_code]. Responses require CCC notifications enabled.
- * One pending response at a time; no EPD/NFC/flash access.
+ * One pending response at a time; async SPI jobs never overwrite diag_response.
  */
 RAM uint8_t diag_response[20];
 RAM uint8_t diag_response_len = 0;
@@ -237,6 +240,9 @@ _attribute_ram_code_ int diag_command_write(void *p)
         diag_response_len = (uint8_t)len;
     } else if (gpio_diag_is_command(data[0])) {
         diag_response_len = gpio_diag_handle_command(
+            data, len, diag_response, (uint8_t)sizeof(diag_response));
+    } else if (epd_diag_is_command(data[0])) {
+        diag_response_len = epd_diag_handle_command(
             data, len, diag_response, (uint8_t)sizeof(diag_response));
     } else {
         diag_response[0] = 0xff;

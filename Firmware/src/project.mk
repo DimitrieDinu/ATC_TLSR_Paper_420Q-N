@@ -10,6 +10,7 @@ $(OUT_PATH)/flash.o \
 $(OUT_PATH)/gpio_diag.o \
 $(OUT_PATH)/time.o \
 $(OUT_PATH)/epd_spi.o \
+$(OUT_PATH)/epd_diag.o \
 $(OUT_PATH)/epd.o \
 $(OUT_PATH)/epd_bw_213.o \
 $(OUT_PATH)/epd_bwr_213.o \

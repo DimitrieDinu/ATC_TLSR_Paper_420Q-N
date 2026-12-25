@@ -70,6 +70,7 @@ uint8_t gpio_diag_handle_command_with_hal(
 
 /* Target-side initialization and command handler (uses Telink 8258 GPIO driver). */
 void gpio_diag_init(void);
+void gpio_diag_sync_all_inputs(void);
 uint8_t gpio_diag_handle_command(
     const uint8_t *req,
     uint16_t req_len,

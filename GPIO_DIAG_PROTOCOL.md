@@ -1,13 +1,13 @@
-# Hanshow 420Q-N BLE GPIO Diagnostic Protocol (Phase 1)
+# Hanshow 420Q-N BLE Diagnostic Protocol (Phase 1 GPIO + Phase 2 Software SPI)
 
 BLE transport:
 - **Device name:** `420Q_XXXXXX`
 - **Service UUID:** `0x1F10`
 - **Characteristic UUID:** `0x1F1F` (`WRITE` + `NOTIFY`)
 - Enable notifications (CCCD bit 0) before sending commands.
-- One pending response at a time (20-byte buffer, matching the default ATT MTU).
+- Single pending 20-byte response buffer (`diag_response[20]`). Writes received while a response is still waiting to be notified are ignored (backpressure). Asynchronous SPI completion **never** overwrites `diag_response`.
 
-## Exposed Pins
+## Verified Hardware Pinout (420Q-N)
 
 | ID | Name  | GPIO | Access       |
 |---:|-------|------|--------------|
@@ -18,74 +18,80 @@ BLE transport:
 | 4  | BUSY  | PA1  | Input only   |
 | 5  | CS    | PD2  | Input/Output |
 
-Excluded pins (never exposed or driven by this interface):
-- `PA7` (shared with SWire / blue LED)
-- `PB4`, `PD3` (red and green status LEDs)
-- NFC pins (`PC0`, `PC1`, `PC4`, `PC6`)
-- `PC5` (unverified `EPD_ENABLE`)
+> **Hardware SPI warning:** Telink SDK hardware SPI group `B6B7D2D7` routes an output onto `PB7`, which conflicts with `D/C` on this board. Phase 2 uses **software SPI Mode 0, MSB-first** with a conservative half-bit delay (`5 µs`).
 
-## Startup Safety
+Excluded pins (never exposed or driven): `PA7` (SWire / blue LED), `PB4`/`PD3` (status LEDs), `PC5` (unverified `EPD_ENABLE`), and NFC pins (`PC0`, `PC1`, `PC4`, `PC6`).
 
-On boot, `gpio_diag_init()` configures all six exposed pins conservatively as floating inputs with output disabled (`output_en = 0`, latch preloaded to `0`, `AS_GPIO`, `PM_PIN_UP_DOWN_FLOAT`, `input_en = 1`). No EPD initialization sequence or pulses are emitted.
+## Startup & Ownership Safety
 
-When switching a pin to output mode (`10 PIN 01`), the output latch is preloaded to `0` (low) before enabling the output driver to minimize glitches. Input remains enabled so `12 PIN` can read back the actual pad level.
+- On boot, `gpio_diag_init()` configures all 6 pins as floating inputs (`output_en = 0`, latch preloaded to `0`, `AS_GPIO`, `PM_PIN_UP_DOWN_FLOAT`, `input_en = 1`).
+- `epd_diag_init()` sets state to `IDLE` without touching or clocking the EPD.
+- While SPI control is acquired (`21`), Phase 1 `10`/`11` commands on any of the 6 pins are rejected with `FF 03` (`FORBIDDEN`). `12` (read) remains allowed.
+- `21` preloads `CS=HIGH`, `RESET=HIGH`, `CLK=LOW`, `MOSI=LOW`, `DC=LOW` **before** enabling output drivers (no reset pulse on acquire). `BUSY` (`PA1`) stays strictly input-only.
+- On `25` (release) or BLE disconnect, any queued/active job is abandoned, `CS` is raised HIGH and `CLK` LOW, all 5 output-capable pins return to floating inputs, and `gpio_diag` direction tracking is reset.
 
-> **Electrical safety note:** Whether driving a line low or high is safe depends on the EPD panel power state (which is not controlled by Phase 1 because `PC5` is unverified and excluded). Avoid leaving active-low or power-sensitive lines driven against an unknown external state.
-
-## Commands & Responses
-
-All multi-byte values are little-endian. All commands and responses are raw binary hex.
-
-### Existing Commands (Preserved)
-
-| Command | Request (hex) | Response (hex) | Description |
-|---------|---------------|----------------|-------------|
-| PING    | `01`          | `81 50 4F 4E 47` | Returns `PONG` |
-| ECHO    | `02 <data...>` (up to 18 bytes) | `82 <data...>` | Echoes payload |
-
-### GPIO Diagnostic Commands
-
-| Command      | Request format       | Response format           | Description |
-|--------------|----------------------|---------------------------|-------------|
-| Set Mode     | `10 PIN MODE`        | `90 PIN MODE STATUS`      | `MODE`: `00` = input, `01` = output |
-| Write Level  | `11 PIN LEVEL`       | `91 PIN LEVEL STATUS`     | `LEVEL`: `00` = low, `01` = high (requires output mode) |
-| Read Level   | `12 PIN`             | `92 PIN LEVEL`            | Returns normalized `00` or `01` |
-| Capabilities | `13`                 | `93 VERSION MASK_LO MASK_HI` | Returns `01` and pin mask `0x003F` |
-| Error        | —                    | `FF ERROR_CODE`           | Returned when a command is rejected |
-
-### Status & Error Codes
+## Error Codes (`FF ERROR_CODE`)
 
 | Code | Name | Meaning |
 |------|------|---------|
 | `0x00` | `OK` | Success |
-| `0x01` | `INVALID_LEN` | Unexpected request length |
+| `0x01` | `INVALID_LEN` | Unexpected request length or `LENGTH` mismatch / `> 17` |
 | `0x02` | `INVALID_PIN` | Pin ID not in `0x00..0x05` |
-| `0x03` | `FORBIDDEN` | Output mode/write on `PA1` (BUSY), or write to a pin currently configured as input |
-| `0x04` | `INVALID_PARAM` | `MODE` or `LEVEL` not `0x00`/`0x01` |
+| `0x03` | `FORBIDDEN` | Output/write on `PA1`, write while input, or conflicting GPIO op while SPI owns the bus |
+| `0x04` | `INVALID_PARAM` | Invalid `MODE`, `LEVEL`, or SPI `TYPE` |
 | `0x05` | `UNKNOWN_CMD` | Unrecognized opcode |
+| `0x06` | `ALREADY_ACQUIRED` | `21` received while SPI bus is already acquired |
+| `0x07` | `NOT_ACQUIRED` | `22`, `24`, or `25` received while SPI bus is `IDLE` |
+| `0x08` | `QUEUE_FULL` | Bounded SPI queue (`4` jobs) is full |
 
-## Hex Examples
+## Existing & Phase 1 Commands
 
-| Action | Write (hex) | Expected Notify (hex) |
-|--------|-------------|-----------------------|
+| Command | Request (hex) | Response (hex) |
+|---------|---------------|----------------|
 | PING | `01` | `81 50 4F 4E 47` |
-| ECHO `DE AD` | `02 DE AD` | `82 DE AD` |
-| Capabilities | `13` | `93 01 3F 00` |
-| Read BUSY (PA1) | `12 04` | `92 04 00` (or `01`) |
-| Set CLK (PD7) as output (preloads low) | `10 00 01` | `90 00 01 00` |
-| Drive CLK (PD7) high | `11 00 01` | `91 00 01 00` |
-| Read CLK (PD7) back | `12 00` | `92 00 01` |
-| Drive CLK (PD7) low | `11 00 00` | `91 00 00 00` |
-| Return CLK (PD7) to input | `10 00 00` | `90 00 00 00` |
-| Write CLK while input (rejected) | `11 00 01` | `FF 03` |
-| Set BUSY (PA1) as output (rejected) | `10 04 01` | `FF 03` |
-| Invalid pin ID `06` | `12 06` | `FF 02` |
-| Invalid mode `02` | `10 00 02` | `FF 04` |
-| Invalid length for `12` | `12` | `FF 01` |
-| Unknown command | `14` | `FF 05` |
+| ECHO | `02 <data...>` (up to 18 bytes) | `82 <data...>` |
+| GPIO Set Mode | `10 PIN MODE` | `90 PIN MODE 00` |
+| GPIO Write Level | `11 PIN LEVEL` | `91 PIN LEVEL 00` |
+| GPIO Read Level | `12 PIN` | `92 PIN LEVEL` |
+| GPIO Capabilities | `13` | `93 01 3F 00` |
 
-## Running Host Unit Tests
+## Phase 2 EPD/SPI Diagnostic Commands (`0x20`–`0x26`)
+
+Each `22` request is one distinct **CS-framed transaction**:
+- `CS` goes LOW at the start of the job, `D/C` is set (`0` = command, `1` = data), all `LENGTH` bytes are clocked out MSB-first in SPI Mode 0 across bounded `main_loop()` batches (max `4` bytes per tick), and `CS` returns HIGH on completion.
+- Commands and data are separate transactions (each with its own `CS` frame).
+
+| Opcode | Request format | Response format | Notes |
+|--------|----------------|-----------------|-------|
+| `0x20` | `20` | `A0 VER MAX_DATA MAX_PER_TICK QUEUE_CAP FLAGS` | `A0 01 11 04 04 01` (`FLAGS` bit 0 = SW SPI Mode 0 MSB-first) |
+| `0x21` | `21` | `A1 STATE STATUS` | Acquires bus, returns `A1 01 00` |
+| `0x22` | `22 TYPE LEN DATA...` | `A2 JOB_ID STATE STATUS` | `TYPE`: `00`=cmd, `01`=data; `1 <= LEN <= 17`; `STATE=02` (BUSY) |
+| `0x23` | `23` | `A3 LEVEL` | Reads `BUSY` (`PA1`), normalized `00`/`01` |
+| `0x24` | `24 LEVEL` | `A4 LEVEL STATUS` | Drives `RESET` (`PD4`), requires acquired state |
+| `0x25` | `25` | `A5 STATE STATUS` | Aborts queue, floats pins, returns `A5 00 00` |
+| `0x26` | `26` | `A6 STATE ACTIVE_ID QUEUED PENDING_BYTES COMPLETED LAST_STATUS` | Poll completion/status deterministically |
+
+States: `00` = `IDLE`, `01` = `ACQUIRED`, `02` = `BUSY`, `03` = `ERROR`.
+
+## Safe Manual Test Sequence (No Unverified Display Commands)
+
+1. `01` -> `81 50 4F 4E 47` (PING regression)
+2. `13` -> `93 01 3F 00` (GPIO caps regression)
+3. `20` -> `A0 01 11 04 04 01` (EPD/SPI caps)
+4. `23` -> `A3 00` (or `A3 01`) (Read BUSY before acquire)
+5. `25` -> `FF 07` (Release while IDLE rejected)
+6. `22 00 01 00` -> `FF 07` (SPI write while IDLE rejected)
+7. `21` -> `A1 01 00` (Acquire bus; `CS=HIGH`, `RESET=HIGH`, `CLK=LOW`, no pulse)
+8. `21` -> `FF 06` (Double acquire rejected)
+9. `10 00 01` -> `FF 03` (Conflicting Phase 1 GPIO mode rejected while SPI owns bus)
+10. `11 00 01` -> `FF 03` (Conflicting Phase 1 GPIO write rejected while SPI owns bus)
+11. `26` -> `A6 01 00 00 00 00 00` (Status: acquired, empty queue)
+12. `25` -> `A5 00 00` (Release bus; pins returned to floating inputs)
+13. `26` -> `A6 00 00 00 00 00 00` (Status: idle)
+
+## Host Unit Tests
 
 ```sh
 gcc -std=c99 -Wall -Wextra -Werror -o test_gpio_diag Firmware/src/gpio_diag.c tests/test_gpio_diag.c -DGPIO_DIAG_HOST_TEST && ./test_gpio_diag
+gcc -std=c99 -Wall -Wextra -Werror -o test_epd_diag Firmware/src/epd_diag.c tests/test_epd_diag.c -DEPD_DIAG_HOST_TEST && ./test_epd_diag
 ```

@@ -5,6 +5,7 @@
 #include "app_config.h"
 #include "drivers.h"
 #include "drivers/8258/gpio_8258.h"
+#include "epd_diag.h"
 #endif
 
 typedef struct {
@@ -246,12 +247,28 @@ void gpio_diag_init(void)
     }
 }
 
+void gpio_diag_sync_all_inputs(void)
+{
+    for (uint8_t i = 0U; i < GPIO_DIAG_PIN_COUNT; ++i) {
+        gpio_diag_state.output_enabled[i] = 0U;
+    }
+}
+
 _attribute_ram_code_ uint8_t gpio_diag_handle_command(
     const uint8_t *req,
     uint16_t req_len,
     uint8_t *resp,
     uint8_t resp_max_len)
 {
+    /* Reject conflicting mode/write requests while EPD/SPI diagnostics own the bus. */
+    if (epd_diag_is_acquired() && req != 0 && req_len >= 2U) {
+        uint8_t cmd = req[0];
+        uint8_t pin_id = req[1];
+        if ((cmd == GPIO_DIAG_CMD_SET_MODE || cmd == GPIO_DIAG_CMD_WRITE) &&
+            pin_id < GPIO_DIAG_PIN_COUNT) {
+            return gpio_diag_error(resp, resp_max_len, GPIO_DIAG_ERR_FORBIDDEN);
+        }
+    }
     return gpio_diag_handle_command_with_hal(
         req, req_len, resp, resp_max_len, &gpio_diag_state, &telink_gpio_hal);
 }
