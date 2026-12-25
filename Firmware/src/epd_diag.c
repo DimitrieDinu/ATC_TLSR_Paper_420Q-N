@@ -148,7 +148,7 @@ void epd_diag_spi_write_byte_phys(
     epd_diag_spi_write_byte_msb(byte, ctx, hal);
 }
 
-uint8_t epd_diag_spi_read_frame_phys(
+uint8_t epd_diag_spi_read_frame_phys_observed(
     uint8_t has_cmd,
     uint8_t cmd_byte,
     uint8_t dc,
@@ -156,8 +156,15 @@ uint8_t epd_diag_spi_read_frame_phys(
     uint8_t framing,
     uint8_t *out_buf,
     const epd_diag_ctx_t *ctx,
-    const epd_diag_hal_t *hal)
+    const epd_diag_hal_t *hal,
+    epd_diag_spi_read_observation_t *observation)
 {
+    if (observation != 0) {
+        observation->sda_before_clocks = 0xFFU;
+        observation->sda_after_clocks = 0xFFU;
+        observation->ones_count = 0U;
+        observation->transitions = 0U;
+    }
     if (ctx == 0 || hal == 0 || out_buf == 0) {
         return EPD_DIAG_ERR_INVALID_PARAM;
     }
@@ -200,9 +207,17 @@ uint8_t epd_diag_spi_read_frame_phys(
         hal->set_cs(0U);
     }
     epd_diag_delay_half(ctx, hal);
+    uint8_t previous_sample = 0U;
+    uint8_t samples_seen = 0U;
+    if (observation != 0) {
+        observation->sda_before_clocks = hal->read_mosi();
+        if (observation->sda_before_clocks > 1U) {
+            status = EPD_DIAG_ERR_READ_FAILED;
+        }
+    }
 
     uint8_t i;
-    for (i = 0U; i < rx_len; ++i) {
+    for (i = 0U; i < rx_len && status == EPD_DIAG_OK; ++i) {
         uint8_t val = 0U;
         uint8_t bit_idx;
         for (bit_idx = 0U; bit_idx < 8U; ++bit_idx) {
@@ -210,6 +225,14 @@ uint8_t epd_diag_spi_read_frame_phys(
             epd_diag_delay_half(ctx, hal);
             hal->set_clk(1U);
             uint8_t lvl = hal->read_mosi();
+            if (observation != 0 && lvl <= 1U) {
+                observation->ones_count = (uint8_t)(observation->ones_count + lvl);
+                if (samples_seen && lvl != previous_sample) {
+                    observation->transitions++;
+                }
+                samples_seen = 1U;
+                previous_sample = lvl;
+            }
             if (lvl > 1U) {
                 status = EPD_DIAG_ERR_READ_FAILED;
                 break;
@@ -223,12 +246,28 @@ uint8_t epd_diag_spi_read_frame_phys(
         out_buf[i] = val;
     }
 
-    /* Deassert CS while SDA is still released, then restore output. */
+    /* Observe SDA while still input and CS asserted, without extra clocks. */
     hal->set_clk(0U);
+    if (observation != 0 && status == EPD_DIAG_OK) {
+        observation->sda_after_clocks = hal->read_mosi();
+        if (observation->sda_after_clocks > 1U) {
+            status = EPD_DIAG_ERR_READ_FAILED;
+        }
+    }
+    /* Deassert CS while SDA is still released, then restore output. */
     hal->set_cs(1U);
     hal->set_dc(0U);
     hal->set_mosi_output(0U);
     return status;
+}
+
+uint8_t epd_diag_spi_read_frame_phys(
+    uint8_t has_cmd, uint8_t cmd_byte, uint8_t dc, uint8_t rx_len,
+    uint8_t framing, uint8_t *out_buf, const epd_diag_ctx_t *ctx,
+    const epd_diag_hal_t *hal)
+{
+    return epd_diag_spi_read_frame_phys_observed(
+        has_cmd, cmd_byte, dc, rx_len, framing, out_buf, ctx, hal, 0);
 }
 
 static void epd_diag_dry_run_read_frame(
