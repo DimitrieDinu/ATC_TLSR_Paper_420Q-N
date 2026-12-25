@@ -100,11 +100,13 @@ static void scr_abort_internal(
     uint8_t err_code)
 {
     if (ctx->run_mode == EPD_SCR_MODE_PHYSICAL && scr_is_running(ctx)) {
-        hal->set_cs(1U);
-        hal->set_clk(0U);
-        hal->release_pins_safe();
+        /* Delegate ALL physical pin and PB5 cleanup to the shared owner. */
         if (diag_ctx != 0) {
-            diag_ctx->state = EPD_DIAG_STATE_IDLE;
+            epd_diag_force_release_with_hal(diag_ctx, hal);
+        } else {
+            hal->set_cs(1U);
+            hal->set_clk(0U);
+            hal->release_pins_safe();
         }
     } else if (ctx->run_mode == EPD_SCR_MODE_DRY_RUN) {
         scr_dry_set_cs(ctx, 1U);
@@ -206,6 +208,23 @@ static uint8_t scr_validate_buffer(
             }
             break;
         }
+
+        case EPD_SCR_OP_SET_PB5:
+            /* Power changes with CS active could interrupt an SPI transaction. */
+            if (len != 1U) {
+                *out_err_off = off;
+                return EPD_SCR_ERR_BAD_LENGTH;
+            }
+            if (cs_low) {
+                *out_err_off = off;
+                return EPD_SCR_ERR_CS_FORBIDDEN;
+            }
+            if (payload[0] != EPD_DIAG_PB5_OP_FLOAT &&
+                payload[0] != EPD_DIAG_PB5_OP_DRIVE_LOW) {
+                *out_err_off = off;
+                return EPD_DIAG_ERR_INVALID_PARAM;
+            }
+            break;
 
         case EPD_SCR_OP_SET_RESET:
             if (len != 1U) {
@@ -339,6 +358,7 @@ void epd_script_ctx_init(epd_script_ctx_t *ctx)
     ctx->dry_clk = 0U;
     ctx->dry_mosi = 0U;
     ctx->dry_reset = 1U;
+    ctx->dry_pb5 = EPD_DIAG_PB5_STATE_FLOATING;
     ctx->dry_cs_low_edges = 0U;
     ctx->dry_cs_high_edges = 0U;
     ctx->dry_dc_changes = 0U;
@@ -610,9 +630,14 @@ uint8_t epd_script_handle_command_with_hal(
                 return scr_error(resp, resp_max_len, EPD_SCR_ERR_NOT_ARMED);
             }
             scr_disarm(ctx);
+            /* Preflight PB5 callbacks before granting a physical script the bus. */
+            if (hal->set_pb5_floating == 0 || hal->set_pb5_output_low == 0) {
+                return scr_error(resp, resp_max_len, EPD_DIAG_ERR_FORBIDDEN);
+            }
             hal->acquire_pins_safe();
             if (diag_ctx != 0) {
                 diag_ctx->state = EPD_DIAG_STATE_ACQUIRED;
+                diag_ctx->pb5_state = EPD_DIAG_PB5_STATE_UNKNOWN;
             }
         } else {
             ctx->dry_cs = 1U;
@@ -620,6 +645,7 @@ uint8_t epd_script_handle_command_with_hal(
             ctx->dry_clk = 0U;
             ctx->dry_mosi = 0U;
             ctx->dry_reset = 1U;
+            ctx->dry_pb5 = EPD_DIAG_PB5_STATE_FLOATING;
             ctx->dry_cs_low_edges = 0U;
             ctx->dry_cs_high_edges = 0U;
             ctx->dry_dc_changes = 0U;
@@ -873,6 +899,28 @@ void epd_script_process_with_hal(
             break;
         }
 
+        case EPD_SCR_OP_SET_PB5:
+            if (is_dry) {
+                ctx->dry_pb5 = payload[0] == EPD_DIAG_PB5_OP_DRIVE_LOW
+                    ? EPD_DIAG_PB5_STATE_DRIVEN_LOW
+                    : EPD_DIAG_PB5_STATE_FLOATING;
+            } else if (diag_ctx != 0) {
+                if (payload[0] == EPD_DIAG_PB5_OP_DRIVE_LOW) {
+                    hal->set_pb5_output_low();
+                    diag_ctx->pb5_state = EPD_DIAG_PB5_STATE_DRIVEN_LOW;
+                } else {
+                    hal->set_pb5_floating();
+                    diag_ctx->pb5_state = EPD_DIAG_PB5_STATE_FLOATING;
+                }
+            } else {
+                scr_abort_internal(ctx, diag_ctx, hal, EPD_SCR_STATE_ERROR,
+                                   EPD_DIAG_ERR_FORBIDDEN);
+                return;
+            }
+            ctx->inst_done++;
+            ctx->pc = (uint16_t)(ctx->pc + 2U + len);
+            break;
+
         case EPD_SCR_OP_SET_RESET:
             if (is_dry) {
                 ctx->dry_reset = payload[0] ? 1U : 0U;
@@ -922,11 +970,13 @@ void epd_script_process_with_hal(
 
         case EPD_SCR_OP_END:
             if (!is_dry) {
-                hal->set_cs(1U);
-                hal->set_clk(0U);
-                hal->release_pins_safe();
+                /* Completion must also float PB5 when the script powered the EPD. */
                 if (diag_ctx != 0) {
-                    diag_ctx->state = EPD_DIAG_STATE_IDLE;
+                    epd_diag_force_release_with_hal(diag_ctx, hal);
+                } else {
+                    hal->set_cs(1U);
+                    hal->set_clk(0U);
+                    hal->release_pins_safe();
                 }
             } else {
                 scr_dry_set_cs(ctx, 1U);
