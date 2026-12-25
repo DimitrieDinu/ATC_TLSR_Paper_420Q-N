@@ -54,6 +54,19 @@ static void test_phase4_script_patterns(void)
     assert(led_state_compute_dual(&st, 1U, 0U, 0U, EPD_LED_ACTIVITY_NONE, 1U, 1499U) == LED_COLOR_RED_GREEN);
     assert(led_state_compute_dual(&st, 1U, 0U, 0U, EPD_LED_ACTIVITY_NONE, 1U, 1500U) == LED_COLOR_GREEN);
 
+    /* Inline physical read completes quickly, but keeps its red blink visible
+     * for 800ms after safe EPD cleanup. */
+    assert(led_state_compute_dual(&st, 1U, 0U, 0U,
+        EPD_LED_ACTIVITY_DONE_SCR_READ, 3U, 3000U) == LED_COLOR_RED_GREEN);
+    assert(led_state_compute_dual(&st, 1U, 0U, 0U,
+        EPD_LED_ACTIVITY_NONE, 3U, 3100U) == LED_COLOR_GREEN);
+    assert(led_state_compute_dual(&st, 1U, 0U, 0U,
+        EPD_LED_ACTIVITY_NONE, 3U, 3200U) == LED_COLOR_RED_GREEN);
+    assert(led_state_compute_dual(&st, 1U, 0U, 0U,
+        EPD_LED_ACTIVITY_NONE, 3U, 3799U) == LED_COLOR_GREEN);
+    assert(led_state_compute_dual(&st, 1U, 0U, 0U,
+        EPD_LED_ACTIVITY_NONE, 3U, 3800U) == LED_COLOR_GREEN);
+
     /* Script error/timeout: 3 red flashes (150 ms ON/OFF x 3 = 900 ms), then green */
     assert(led_state_compute_dual(&st, 1U, 0U, 0U, EPD_LED_ACTIVITY_SCR_ERROR, 2U, 2000U) == LED_COLOR_RED);
     assert(led_state_compute_dual(&st, 1U, 0U, 0U, EPD_LED_ACTIVITY_NONE, 2U, 2150U) == LED_COLOR_OFF);
