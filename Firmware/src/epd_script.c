@@ -547,6 +547,18 @@ uint8_t epd_script_handle_command_with_hal(
         return 12U;
     }
 
+    case EPD_SCR_CMD_EXT_CAPS: {
+        /* CC version flags: 0x01 = pre-reset factory SPI setup 0x0C. */
+        if (req_len != 1U) {
+            return scr_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
+        }
+        if (resp_max_len < 3U) return 0U;
+        resp[0] = EPD_SCR_RSP_EXT_CAPS;
+        resp[1] = 1U;
+        resp[2] = EPD_SCR_EXT_CAP_FACTORY_SPI;
+        return 3U;
+    }
+
     case EPD_SCR_CMD_BEGIN: {
         if (req_len != 3U && req_len != 5U) {
             return scr_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
