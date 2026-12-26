@@ -37,6 +37,13 @@ jobs:
           chmod -R u+rx tc32_linux/bin tc32_linux/lib/gcc/tc32-elf
           ./tc32_linux/bin/tc32-elf-gcc --version
 
+      - name: Run EPD diagnostic host regression tests
+        run: |
+          cc -std=c99 -O2 -Wall -Wextra -DEPD_DIAG_HOST_TEST ../tests/test_epd_diag.c src/epd_diag.c -o /tmp/epd_diag_tests
+          /tmp/epd_diag_tests
+          cc -std=c99 -O2 -Wall -Wextra -DEPD_DIAG_HOST_TEST -DEPD_SCRIPT_HOST_TEST ../tests/test_epd_script.c src/epd_diag.c src/epd_script.c -o /tmp/epd_script_tests
+          /tmp/epd_script_tests
+
       - name: Compile firmware
         run: make -j2
 
