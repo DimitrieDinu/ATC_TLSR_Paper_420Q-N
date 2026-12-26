@@ -683,7 +683,8 @@ uint8_t epd_script_handle_command_with_hal(
             if (!scr_arm_is_valid(ctx, hal)) {
                 return scr_error(resp, resp_max_len, EPD_SCR_ERR_NOT_ARMED);
             }
-            scr_disarm(ctx);
+            /* Do not consume the arm token until all backend checks pass.
+             * A rejected run must never configure GPIOs. */
             /* Legacy scripts remain compatible with HALs without PB5 support.
              * For PB5 scripts, reject missing callbacks before any GPIO activity. */
             uint16_t inspect_off = 0U;
@@ -714,6 +715,7 @@ uint8_t epd_script_handle_command_with_hal(
                 }
                 inspect_off = (uint16_t)(inspect_off + 2U + slen);
             }
+            scr_disarm(ctx);
             hal->acquire_pins_safe();
             if (diag_ctx != 0) {
                 diag_ctx->state = EPD_DIAG_STATE_ACQUIRED;
