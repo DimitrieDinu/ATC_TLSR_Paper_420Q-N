@@ -23,6 +23,9 @@ static uint32_t m_phys_calls;
 static uint32_t m_hw_write_calls, m_hw_read_calls;
 static uint8_t m_hw_last_dc, m_hw_last_cmd, m_hw_last_split;
 static uint32_t m_pb5_low_calls, m_pb5_float_calls, m_rel_seq, m_pb5_float_seq, m_seq;
+static uint8_t m_factory_spi_active;
+static uint32_t m_factory_spi_init_calls, m_factory_spi_release_calls;
+static uint32_t m_factory_spi_init_seq, m_last_reset_low_seq;
 static uint8_t m_pb5_low;
 static uint32_t m_cs_low_edges, m_cs_high_edges;
 static uint32_t m_dc_clk_high_errs;
@@ -41,6 +44,9 @@ static void reset_mock(void)
     m_hw_write_calls = m_hw_read_calls = 0U;
     m_hw_last_dc = m_hw_last_cmd = m_hw_last_split = 0U;
     m_pb5_low_calls = m_pb5_float_calls = m_rel_seq = m_pb5_float_seq = m_seq = 0U;
+    m_factory_spi_active = 0U;
+    m_factory_spi_init_calls = m_factory_spi_release_calls = 0U;
+    m_factory_spi_init_seq = m_last_reset_low_seq = 0U;
     m_pb5_low = 0U;
     m_cs_low_edges = 0U; m_cs_high_edges = 0U;
     m_dc_clk_high_errs = 0U;
@@ -50,7 +56,16 @@ static void reset_mock(void)
 }
 
 static void h_acq(void) { m_phys_calls++; m_cs = 1U; m_rst = 1U; m_clk = 0U; m_prev_clk = 0U; }
-static void h_rel(void) { m_phys_calls++; m_rel_seq = ++m_seq; }
+static void h_rel(void)
+{
+    /* Device cleanup disables the persistent HW SPI peripheral. */
+    if (m_factory_spi_active) {
+        m_factory_spi_active = 0U;
+        m_factory_spi_release_calls++;
+    }
+    m_phys_calls++;
+    m_rel_seq = ++m_seq;
+}
 static void h_pb5_low(void) { m_phys_calls++; m_pb5_low_calls++; m_pb5_low = 1U; ++m_seq; }
 static void h_pb5_float(void) { m_phys_calls++; m_pb5_float_calls++; m_pb5_low = 0U; m_pb5_float_seq = ++m_seq; }
 static void h_input(void) { m_phys_calls++; m_input_mode = 1U; }
@@ -83,7 +98,26 @@ static void h_dc(uint8_t l)
     m_dc = l;
 }
 static void h_mosi(uint8_t l) { m_phys_calls++; m_mosi = l; }
-static void h_rst(uint8_t l)  { m_phys_calls++; m_rst = l; }
+static void h_rst(uint8_t l)
+{
+    m_phys_calls++;
+    if (!l) m_last_reset_low_seq = ++m_seq;
+    m_rst = l;
+}
+static void h_factory_init(void)
+{
+    assert(m_pb5_low == 1U);
+    m_factory_spi_active = 1U;
+    m_factory_spi_init_calls++;
+    m_factory_spi_init_seq = ++m_seq;
+    m_phys_calls++;
+}
+static void h_factory_release(void)
+{
+    m_factory_spi_active = 0U;
+    m_factory_spi_release_calls++;
+    m_phys_calls++;
+}
 static uint8_t h_busy(void)   { m_phys_calls++; return m_busy; }
 static uint8_t h_panel_mask(void)
 {
@@ -158,6 +192,8 @@ static const epd_diag_hal_t mock_hal = {
     .hw_spi_write = h_hw_write,
     .hw_spi_read = h_hw_read,
     .read_panel_pin_mask = h_panel_mask,
+    .factory_spi_init = h_factory_init,
+    .factory_spi_release = h_factory_release,
 };
 
 static uint8_t upload_script(
@@ -888,8 +924,64 @@ static void test_script_io_trace_dry_run_and_validation(void)
     assert(m_phys_calls == 0U);
 }
 
+static void test_factory_spi_pre_reset_and_abort_cleanup(void)
+{
+    epd_script_ctx_t sctx;
+    epd_diag_ctx_t dctx;
+    epd_diag_hal_t missing = mock_hal;
+    uint8_t resp[20];
+    uint8_t val[] = {EPD_SCR_CMD_VALIDATE, 0U};
+    uint8_t dry[] = {EPD_SCR_CMD_RUN, 0U, EPD_SCR_MODE_DRY_RUN};
+    uint8_t arm[] = {EPD_SCR_CMD_RUN, 0U, EPD_SCR_MODE_ARM_PHYSICAL};
+    uint8_t phys[] = {EPD_SCR_CMD_RUN, 0U, EPD_SCR_MODE_PHYSICAL};
+    const uint8_t code[] = {
+        EPD_SCR_OP_SET_PB5, 1, 1,
+        EPD_SCR_OP_DELAY_MS, 2, 10, 0,
+        EPD_SCR_OP_FACTORY_SPI_SETUP, 1, 1,
+        EPD_SCR_OP_SET_RESET, 1, 1,
+        EPD_SCR_OP_DELAY_MS, 2, 20, 0,
+        EPD_SCR_OP_SET_RESET, 1, 0,
+        EPD_SCR_OP_WAIT_BUSY, 3, 1, 20, 0,
+        EPD_SCR_OP_END, 0
+    };
+    uint8_t sid;
+    epd_script_ctx_init(&sctx);
+    epd_diag_ctx_init(&dctx);
+    reset_mock();
+    sid = upload_script(&sctx, &dctx, code, sizeof(code), 1U);
+    val[1] = dry[1] = arm[1] = phys[1] = sid;
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 7);
+    assert(epd_script_handle_command_with_hal(dry, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
+    assert(m_phys_calls == 0U && m_factory_spi_init_calls == 0U);
+    epd_script_on_disconnect_with_hal(&sctx, &dctx, &mock_hal);
+
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 7);
+    assert(epd_script_handle_command_with_hal(arm, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    missing.factory_spi_init = 0;
+    assert(epd_script_handle_command_with_hal(phys, 3, resp, sizeof(resp), &sctx, &dctx, &missing) == 2);
+    assert(resp[1] == EPD_DIAG_ERR_FORBIDDEN && m_phys_calls == 0U);
+    assert(epd_script_handle_command_with_hal(phys, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
+    assert(sctx.state == EPD_SCR_STATE_WAITING && m_factory_spi_init_calls == 0U);
+    m_tick += 10U;
+    epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
+    assert(m_factory_spi_active == 1U && m_factory_spi_init_calls == 1U);
+    assert(sctx.state == EPD_SCR_STATE_WAITING && m_factory_spi_init_seq != 0U);
+    m_tick += 20U;
+    epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
+    assert(m_last_reset_low_seq > m_factory_spi_init_seq);
+    assert(sctx.wait_kind == 2U && m_factory_spi_active);
+    m_tick += 20U;
+    epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
+    assert(sctx.state == EPD_SCR_STATE_ERROR && sctx.last_err == EPD_SCR_ERR_BUSY_TIMEOUT);
+    assert(m_factory_spi_active == 0U && m_factory_spi_release_calls == 1U);
+    assert(m_pb5_float_calls == 1U && !m_pb5_low);
+}
+
 int main(void)
 {
+    test_factory_spi_pre_reset_and_abort_cleanup();
     test_script_io_trace_dry_run_and_validation();
     test_script_io_trace_and_fixed_tick_timeout();
     test_script_hwspi_switch_and_long_busy_timeout();
