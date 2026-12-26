@@ -105,7 +105,7 @@ uint8_t epd_panel_hwspi_write_frame(uint8_t dc, const uint8_t *data, uint8_t len
 {
     uint8_t i, status = 0U;
     if (dc > 1U || data == 0 || len == 0U || len > 17U) return SPI_FAIL;
-    hw_begin();
+    if (!hw_session_active) hw_begin();
     gpio_write(HW_DC, dc);
     gpio_write(HW_CS, 0);
     for (i = 0U; i < len; ++i) {
