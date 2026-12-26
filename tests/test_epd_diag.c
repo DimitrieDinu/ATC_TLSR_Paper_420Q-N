@@ -240,7 +240,7 @@ static void test_phase2_command_range_and_caps(void)
     assert(epd_diag_is_command(0x26));
     assert(epd_diag_is_command(0x27));
     assert(epd_diag_is_command(0x28));
-    assert(!epd_diag_is_command(0x29));
+    assert(epd_diag_is_command(0x29));
     assert(epd_diag_is_command(0x30));
     assert(epd_diag_is_command(0x36));
     assert(!epd_diag_is_command(0x37));
@@ -937,9 +937,36 @@ static void test_phase5b_pb5_abort_timeout_repeats_and_edge_cases(void)
     assert(ctx.pb5_state == EPD_DIAG_PB5_STATE_UNKNOWN);
 }
 
+static void test_hw_spi_probe_dispatch_and_safety(void)
+{
+    epd_diag_ctx_t ctx;
+    uint8_t resp[20] = {0};
+    uint8_t query[] = {0x29, 0x00};
+    uint8_t write[] = {0x29, 0x01, 0x00, 0x01, 0x41};
+    uint8_t read[] = {0x29, 0x02, 0x40, 0x02, 0x01};
+    uint8_t acquire[] = {0x21};
+    uint8_t release[] = {0x25};
+    epd_diag_ctx_init(&ctx);
+    mock_reset_all();
+
+    /* Host fixture has no hardware SPI backend; must never issue GPIO calls. */
+    assert(epd_diag_handle_command_with_hal(query, 2, resp, sizeof(resp), &ctx, &mock_hal) == 3);
+    assert(resp[0] == 0xA9 && resp[1] == 0 && resp[2] == 0);
+    assert(mock_total_phys_calls() == 0);
+    assert(epd_diag_handle_command_with_hal(write, 5, resp, sizeof(resp), &ctx, &mock_hal) == 2);
+    assert(resp[0] == 0xff && resp[1] == EPD_DIAG_ERR_NOT_ACQ);
+    assert(epd_diag_handle_command_with_hal(acquire, 1, resp, sizeof(resp), &ctx, &mock_hal) == 3);
+    assert(epd_diag_handle_command_with_hal(write, 5, resp, sizeof(resp), &ctx, &mock_hal) == 2);
+    assert(resp[0] == 0xff && resp[1] == EPD_DIAG_ERR_FORBIDDEN);
+    assert(epd_diag_handle_command_with_hal(read, 5, resp, sizeof(resp), &ctx, &mock_hal) == 2);
+    assert(resp[0] == 0xff && resp[1] == EPD_DIAG_ERR_FORBIDDEN);
+    assert(epd_diag_handle_command_with_hal(release, 1, resp, sizeof(resp), &ctx, &mock_hal) == 3);
+}
+
 int main(void)
 {
     test_phase2_command_range_and_caps();
+    test_hw_spi_probe_dispatch_and_safety();
     test_phase2_acquire_release_and_reset();
     test_phase2_spi_framing_and_overflow();
     test_phase3_caps_and_continuous_cs_physical();
