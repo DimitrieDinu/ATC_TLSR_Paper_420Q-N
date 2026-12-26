@@ -63,6 +63,7 @@
 #define EPD_SCR_CMD_READ_OBSERVE      0x49U
 #define EPD_SCR_CMD_READ_IO_TRACE     0x4AU
 #define EPD_SCR_CMD_CLOCK_STATUS      0x4BU
+#define EPD_SCR_CMD_EXT_CAPS          0x4CU  /* feature bits beyond C0's full byte */
 
 #define EPD_SCR_RSP_CAPS              0xC0U
 #define EPD_SCR_RSP_BEGIN             0xC1U
