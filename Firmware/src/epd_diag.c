@@ -1268,6 +1268,18 @@ static void telink_epd_set_pb5_output_low(void)
     gpio_set_output_en(Q420_EPD_PWR_PB5, 1);
 }
 
+static uint8_t telink_epd_read_panel_pin_mask(void)
+{
+    /* Digital levels only: these are NOT voltage measurements. PA7 untouched. */
+    return (uint8_t)((gpio_read(Q420_EPD_BUSY)  ? 0x01U : 0U) |
+                     (gpio_read(Q420_EPD_RESET) ? 0x02U : 0U) |
+                     (gpio_read(Q420_EPD_PWR_PB5) ? 0x04U : 0U) |
+                     (gpio_read(Q420_EPD_CS)    ? 0x08U : 0U) |
+                     (gpio_read(Q420_EPD_DC)    ? 0x10U : 0U) |
+                     (gpio_read(Q420_EPD_MOSI)  ? 0x20U : 0U) |
+                     (gpio_read(Q420_EPD_CLK)   ? 0x40U : 0U));
+}
+
 static const epd_diag_hal_t telink_epd_hal = {
     .acquire_pins_safe = telink_epd_acquire_pins_safe,
     .release_pins_safe = telink_epd_release_pins_safe,
@@ -1289,6 +1301,7 @@ static const epd_diag_hal_t telink_epd_hal = {
     .set_pb5_output_low = telink_epd_set_pb5_output_low,
     .hw_spi_write = epd_panel_hwspi_write_frame,
     .hw_spi_read = epd_panel_hwspi_read_frame,
+    .read_panel_pin_mask = telink_epd_read_panel_pin_mask,
 };
 
 void epd_diag_init(void)
