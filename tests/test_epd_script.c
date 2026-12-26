@@ -85,6 +85,14 @@ static void h_dc(uint8_t l)
 static void h_mosi(uint8_t l) { m_phys_calls++; m_mosi = l; }
 static void h_rst(uint8_t l)  { m_phys_calls++; m_rst = l; }
 static uint8_t h_busy(void)   { m_phys_calls++; return m_busy; }
+static uint8_t h_panel_mask(void)
+{
+    m_phys_calls++;
+    return (uint8_t)((m_busy ? 1U : 0U) | (m_rst ? 2U : 0U) |
+                     (m_pb5_low ? 0U : 4U) | (m_cs ? 8U : 0U) |
+                     (m_dc ? 16U : 0U) | (m_mosi ? 32U : 0U) |
+                     (m_clk ? 64U : 0U));
+}
 static void h_dly(void)       { m_phys_calls++; }
 static void h_dly_us(uint8_t u) { (void)u; m_phys_calls++; }
 static uint32_t h_tick(void)  { return m_tick; }
@@ -149,6 +157,7 @@ static const epd_diag_hal_t mock_hal = {
     .read_mosi = h_read_mosi,
     .hw_spi_write = h_hw_write,
     .hw_spi_read = h_hw_read,
+    .read_panel_pin_mask = h_panel_mask,
 };
 
 static uint8_t upload_script(
@@ -763,8 +772,91 @@ static void test_script_hwspi_rejects_bad_framing(void)
     assert(m_phys_calls == 0U);
 }
 
+static void test_script_io_trace_and_fixed_tick_timeout(void)
+{
+    epd_script_ctx_t sctx;
+    epd_diag_ctx_t dctx;
+    epd_diag_hal_t timer16 = mock_hal;
+    uint8_t resp[20];
+    uint8_t val[] = {EPD_SCR_CMD_VALIDATE, 0U};
+    uint8_t arm[] = {EPD_SCR_CMD_RUN, 0U, EPD_SCR_MODE_ARM_PHYSICAL};
+    uint8_t phys[] = {EPD_SCR_CMD_RUN, 0U, EPD_SCR_MODE_PHYSICAL};
+    uint8_t rd0[] = {EPD_SCR_CMD_READ_IO_TRACE, 0U, 0U};
+    uint8_t rd3[] = {EPD_SCR_CMD_READ_IO_TRACE, 0U, 3U};
+    uint8_t time_req[] = {EPD_SCR_CMD_CLOCK_STATUS};
+    const uint8_t code[] = {
+        EPD_SCR_OP_SET_PB5, 1, 1,
+        EPD_SCR_OP_SAMPLE_IO, 1, 1,       /* PB5 LOW */
+        EPD_SCR_OP_SET_RESET, 1, 0,
+        EPD_SCR_OP_DELAY_MS, 2, 10, 0,    /* 10 milliseconds */
+        EPD_SCR_OP_SAMPLE_IO, 1, 2,       /* RESET LOW */
+        EPD_SCR_OP_SET_RESET, 1, 1,
+        EPD_SCR_OP_SAMPLE_IO, 1, 3,       /* RESET HIGH */
+        EPD_SCR_OP_WAIT_BUSY, 3, 1, 20, 0,
+        EPD_SCR_OP_END, 0
+    };
+    uint8_t sid;
+    timer16.ticks_per_ms = 16000U;
+    epd_script_ctx_init(&sctx);
+    epd_diag_ctx_init(&dctx);
+    reset_mock();
+    sid = upload_script(&sctx, &dctx, code, sizeof(code), 1U);
+    val[1] = arm[1] = phys[1] = rd0[1] = rd3[1] = sid;
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &timer16) == 7);
+    assert(epd_script_handle_command_with_hal(arm, 3, resp, sizeof(resp), &sctx, &dctx, &timer16) == 5);
+    assert(epd_script_handle_command_with_hal(phys, 3, resp, sizeof(resp), &sctx, &dctx, &timer16) == 5);
+    epd_script_process_with_hal(&sctx, &dctx, &timer16);
+    assert(sctx.state == EPD_SCR_STATE_WAITING && sctx.io_trace_count == 1U);
+    assert(sctx.io_trace[0].tag == 1U && sctx.io_trace[0].elapsed_ms == 0U);
+    assert((sctx.io_trace[0].levels & 4U) == 0U); /* PB5 digital LOW */
+
+    m_tick += 160000U; /* fixed 16 MHz timer, 10 ms */
+    epd_script_process_with_hal(&sctx, &dctx, &timer16);
+    assert(sctx.state == EPD_SCR_STATE_WAITING && sctx.io_trace_count == 4U);
+    assert(sctx.io_trace[1].tag == 2U && (sctx.io_trace[1].levels & 2U) == 0U);
+    assert(sctx.io_trace[2].tag == 3U && (sctx.io_trace[2].levels & 2U) != 0U);
+    assert(sctx.io_trace[3].tag == 0xFEU);
+    assert(sctx.io_trace[2].elapsed_ms == 10U);
+    /* The timer telemetry is read-only and allowed while script is WAITING. */
+    m_tick += 19U * 16000U;
+    assert(epd_script_handle_command_with_hal(time_req, 1, resp, sizeof(resp), &sctx, &dctx, &timer16) == 13);
+    assert(resp[0] == EPD_SCR_RSP_CLOCK_STATUS);
+    assert(resp[3] == 0x80U && resp[4] == 0x3EU); /* 16000 ticks/ms */
+    assert(resp[9] == 29U && resp[10] == 0U);
+    assert(resp[11] == 19U && resp[12] == 0U);
+    epd_script_process_with_hal(&sctx, &dctx, &timer16);
+    assert(sctx.state == EPD_SCR_STATE_WAITING);
+
+    m_tick += 16000U;
+    epd_script_process_with_hal(&sctx, &dctx, &timer16);
+    assert(sctx.state == EPD_SCR_STATE_ERROR && sctx.last_err == EPD_SCR_ERR_BUSY_TIMEOUT);
+    assert(sctx.io_trace_count == 5U && sctx.io_trace[4].tag == 0xFFU);
+    assert(sctx.io_trace[4].elapsed_ms == 30U);
+    assert(m_pb5_low == 0U && m_pb5_float_calls == 1U && dctx.state == EPD_DIAG_STATE_IDLE);
+    assert(epd_script_handle_command_with_hal(rd0, 3, resp, sizeof(resp), &sctx, &dctx, &timer16) == 18);
+    assert(resp[0] == EPD_SCR_RSP_READ_IO_TRACE && resp[2] == 5U && resp[4] == 3U);
+    assert(resp[6] == 1U && resp[10] == 2U && resp[14] == 3U);
+    assert(epd_script_handle_command_with_hal(rd3, 3, resp, sizeof(resp), &sctx, &dctx, &timer16) == 14);
+    assert(resp[6] == 0xFEU && resp[10] == 0xFFU);
+    assert(epd_script_handle_command_with_hal(time_req, 1, resp, sizeof(resp), &sctx, &dctx, &timer16) == 13);
+    assert(resp[9] == 30U && resp[11] == 0U);
+
+    /* Missing pin sampler means a script cannot acquire GPIO and then fail. */
+    epd_script_ctx_init(&sctx);
+    epd_diag_ctx_init(&dctx);
+    reset_mock();
+    sid = upload_script(&sctx, &dctx, code, sizeof(code), 0U);
+    val[1] = arm[1] = phys[1] = sid;
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &timer16) == 7);
+    assert(epd_script_handle_command_with_hal(arm, 3, resp, sizeof(resp), &sctx, &dctx, &timer16) == 5);
+    timer16.read_panel_pin_mask = 0;
+    assert(epd_script_handle_command_with_hal(phys, 3, resp, sizeof(resp), &sctx, &dctx, &timer16) == 2);
+    assert(resp[1] == EPD_DIAG_ERR_FORBIDDEN && m_phys_calls == 0U);
+}
+
 int main(void)
 {
+    test_script_io_trace_and_fixed_tick_timeout();
     test_script_hwspi_switch_and_long_busy_timeout();
     test_script_hwspi_rejects_bad_framing();
     test_validation_errors();
@@ -775,6 +867,6 @@ int main(void)
     test_phase5c_pb5_physical_cleanup();
     test_phase5d_inline_read_same_power_session();
     test_phase5d_inline_read_rejects_bad_scripts();
-    printf("All epd_script Phase 4 + Phase 5C + Phase 5D unit tests passed.\n");
+    printf("All epd_script protocol, HW-SPI, timing and IO-trace unit tests passed.\n");
     return 0;
 }
