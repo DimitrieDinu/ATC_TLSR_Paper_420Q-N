@@ -772,6 +772,11 @@ uint8_t epd_script_handle_command_with_hal(
                     hal->hw_spi_read == 0) {
                     return scr_error(resp, resp_max_len, EPD_DIAG_ERR_FORBIDDEN);
                 }
+                if (sop == EPD_SCR_OP_FACTORY_SPI_SETUP &&
+                    (hal->factory_spi_init == 0 || hal->factory_spi_release == 0 ||
+                     diag_ctx == 0)) {
+                    return scr_error(resp, resp_max_len, EPD_DIAG_ERR_FORBIDDEN);
+                }
                 if (sop == EPD_SCR_OP_SAMPLE_IO &&
                     hal->read_panel_pin_mask == 0) {
                     return scr_error(resp, resp_max_len, EPD_DIAG_ERR_FORBIDDEN);
