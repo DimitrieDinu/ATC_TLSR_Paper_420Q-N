@@ -16,6 +16,8 @@ static uint32_t m_read_samples, m_read_samples_while_pb5_low;
 static const uint8_t m_read_fixture[] = {0x5A, 0xC3};
 static uint32_t m_tick;
 static uint32_t m_phys_calls;
+static uint32_t m_hw_write_calls, m_hw_read_calls;
+static uint8_t m_hw_last_dc, m_hw_last_cmd, m_hw_last_split;
 static uint32_t m_pb5_low_calls, m_pb5_float_calls, m_rel_seq, m_pb5_float_seq, m_seq;
 static uint8_t m_pb5_low;
 static uint32_t m_cs_low_edges, m_cs_high_edges;
@@ -32,6 +34,8 @@ static void reset_mock(void)
     m_read_samples = m_read_samples_while_pb5_low = 0U;
     m_tick = 100U;
     m_phys_calls = 0U;
+    m_hw_write_calls = m_hw_read_calls = 0U;
+    m_hw_last_dc = m_hw_last_cmd = m_hw_last_split = 0U;
     m_pb5_low_calls = m_pb5_float_calls = m_rel_seq = m_pb5_float_seq = m_seq = 0U;
     m_pb5_low = 0U;
     m_cs_low_edges = 0U; m_cs_high_edges = 0U;
@@ -98,6 +102,29 @@ static void h_clk(uint8_t l)
     m_clk = l;
 }
 
+static uint8_t h_hw_write(uint8_t dc, const uint8_t *bytes, uint8_t len)
+{
+    assert(bytes != 0 && len > 0U);
+    assert(m_cs == 1U && m_pb5_low);
+    m_phys_calls++;
+    m_hw_write_calls++;
+    m_hw_last_dc = dc;
+    m_hw_last_cmd = bytes[0];
+    return 0U;
+}
+
+static uint8_t h_hw_read(uint8_t cmd, uint8_t len, uint8_t split, uint8_t *out)
+{
+    uint8_t i;
+    assert(m_cs == 1U && m_pb5_low);
+    m_phys_calls++;
+    m_hw_read_calls++;
+    m_hw_last_cmd = cmd;
+    m_hw_last_split = split;
+    for (i = 0U; i < len; ++i) out[i] = (uint8_t)(0xA0U + i);
+    return 0U;
+}
+
 static const epd_diag_hal_t mock_hal = {
     .acquire_pins_safe = h_acq,
     .release_pins_safe = h_rel,
@@ -116,6 +143,8 @@ static const epd_diag_hal_t mock_hal = {
     .set_mosi_input = h_input,
     .set_mosi_output = h_output,
     .read_mosi = h_read_mosi,
+    .hw_spi_write = h_hw_write,
+    .hw_spi_read = h_hw_read,
 };
 
 static uint8_t upload_script(
@@ -600,8 +629,137 @@ static void test_phase5d_inline_read_rejects_bad_scripts(void)
     assert(m_read_samples == 0U && m_phys_calls == 0U);
 }
 
+
+static void test_script_hwspi_switch_and_long_busy_timeout(void)
+{
+    epd_script_ctx_t sctx;
+    epd_diag_ctx_t dctx;
+    epd_diag_hal_t without_hw = mock_hal;
+    uint8_t resp[20];
+    uint8_t val[] = {EPD_SCR_CMD_VALIDATE, 0};
+    uint8_t dry[] = {EPD_SCR_CMD_RUN, 0, EPD_SCR_MODE_DRY_RUN};
+    uint8_t arm[] = {EPD_SCR_CMD_RUN, 0, EPD_SCR_MODE_ARM_PHYSICAL};
+    uint8_t run[] = {EPD_SCR_CMD_RUN, 0, EPD_SCR_MODE_PHYSICAL};
+
+    const uint8_t full_probe[] = {
+        EPD_SCR_OP_SET_PB5, 1, EPD_DIAG_PB5_OP_DRIVE_LOW,
+        EPD_SCR_OP_DELAY_MS, 2, 10, 0,
+        EPD_SCR_OP_SET_RESET, 1, 0,
+        EPD_SCR_OP_DELAY_MS, 2, 200, 0,
+        EPD_SCR_OP_SET_RESET, 1, 1,
+        EPD_SCR_OP_DELAY_MS, 2, 20, 0,
+        EPD_SCR_OP_SET_RESET, 1, 0,
+        EPD_SCR_OP_DELAY_MS, 2, 200, 0,
+        EPD_SCR_OP_SET_RESET, 1, 1,
+        EPD_SCR_OP_WAIT_BUSY, 3, 1, 0x20, 0x4E, /* 20,000ms */
+        EPD_SCR_OP_SET_SPI_BACKEND, 1, EPD_SCR_SPI_HARDWARE,
+        EPD_SCR_OP_SPI_CMD, 1, 0x41,
+        EPD_SCR_OP_SPI_DATA, 1, 0x00,
+        EPD_SCR_OP_SPI_READ, 5, 2, EPD_DIAG_TYPE_DATA, 1, 0x40, EPD_DIAG_READ_CS_SPLIT,
+        EPD_SCR_OP_SET_SPI_BACKEND, 1, EPD_SCR_SPI_SOFTWARE,
+        EPD_SCR_OP_END, 0
+    };
+    epd_script_ctx_init(&sctx);
+    epd_diag_ctx_init(&dctx);
+    reset_mock();
+    uint8_t sid = upload_script(&sctx, &dctx, full_probe, sizeof(full_probe), 1);
+    val[1] = dry[1] = arm[1] = run[1] = sid;
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 7);
+    assert(epd_script_handle_command_with_hal(dry, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
+    assert(m_phys_calls == 0U && m_hw_write_calls == 0U && m_hw_read_calls == 0U);
+
+    /* Validated dry-run can be interrupted, then revalidated for physical. */
+    epd_script_on_disconnect_with_hal(&sctx, &dctx, &mock_hal);
+    assert(sctx.state == EPD_SCR_STATE_ABORTED);
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 7);
+    assert(epd_script_handle_command_with_hal(arm, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    without_hw.hw_spi_write = 0;
+    without_hw.hw_spi_read = 0;
+    assert(epd_script_handle_command_with_hal(run, 3, resp, sizeof(resp), &sctx, &dctx, &without_hw) == 2);
+    assert(resp[1] == EPD_DIAG_ERR_FORBIDDEN && m_phys_calls == 0U);
+    assert(epd_script_handle_command_with_hal(run, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+
+    /* Advance clock through exact firmware-side reset and wait, no BLE per pulse. */
+    {
+        unsigned n;
+        for (n = 0U; n < 60U && sctx.state != EPD_SCR_STATE_COMPLETED; ++n) {
+            epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
+            if (sctx.wait_kind == 1U) {
+                m_tick += (uint32_t)(sctx.wait_timeout_ticks);
+            } else if (sctx.wait_kind == 2U) {
+                m_busy = 1U;
+            }
+        }
+    }
+    assert(sctx.state == EPD_SCR_STATE_COMPLETED);
+    assert(m_hw_write_calls == 2U && m_hw_read_calls == 1U);
+    assert(m_hw_last_cmd == 0x40U && m_hw_last_split == 1U);
+    assert(sctx.read_valid == 1U && sctx.read_buf[0] == 0xA0U && sctx.read_buf[1] == 0xA1U);
+    assert(sctx.read_has_observation == 0U);
+    assert(m_pb5_low_calls == 1U && m_pb5_float_calls == 1U && m_pb5_low == 0U);
+
+    /* A 20s BUSY timeout is accepted and aborts safely without doing SPI. */
+    epd_script_ctx_init(&sctx);
+    epd_diag_ctx_init(&dctx);
+    reset_mock();
+    sid = upload_script(&sctx, &dctx, full_probe, sizeof(full_probe), 0);
+    val[1] = arm[1] = run[1] = sid;
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 7);
+    assert(epd_script_handle_command_with_hal(arm, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    assert(epd_script_handle_command_with_hal(run, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    {
+        unsigned n;
+        for (n = 0U; n < 40U && sctx.wait_kind != 2U; ++n) {
+            epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
+            if (sctx.wait_kind == 1U) m_tick += sctx.wait_timeout_ticks;
+        }
+    }
+    assert(sctx.wait_kind == 2U);
+    m_tick += 20000U;
+    epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
+    assert(sctx.state == EPD_SCR_STATE_ERROR && sctx.last_err == EPD_SCR_ERR_BUSY_TIMEOUT);
+    assert(m_hw_write_calls == 0U && m_hw_read_calls == 0U);
+    assert(m_pb5_low_calls == 1U && m_pb5_float_calls == 1U && !m_pb5_low);
+}
+
+static void test_script_hwspi_rejects_bad_framing(void)
+{
+    epd_script_ctx_t sctx;
+    epd_diag_ctx_t dctx;
+    uint8_t resp[20];
+    uint8_t val[] = {EPD_SCR_CMD_VALIDATE, 0};
+    const uint8_t cs_bad[] = {
+        EPD_SCR_OP_SET_SPI_BACKEND, 1, EPD_SCR_SPI_HARDWARE,
+        EPD_SCR_OP_CS_BEGIN, 0, EPD_SCR_OP_CS_END, 0, EPD_SCR_OP_END, 0
+    };
+    const uint8_t read_bad[] = {
+        EPD_SCR_OP_SET_SPI_BACKEND, 1, EPD_SCR_SPI_HARDWARE,
+        EPD_SCR_OP_SPI_READ, 5, 2, 1, 0, 0x40, 0,
+        EPD_SCR_OP_END, 0
+    };
+    const uint8_t select_bad[] = {
+        EPD_SCR_OP_SET_SPI_BACKEND, 1, 2, EPD_SCR_OP_END, 0
+    };
+    epd_script_ctx_init(&sctx);
+    epd_diag_ctx_init(&dctx);
+    reset_mock();
+    val[1] = upload_script(&sctx, &dctx, cs_bad, sizeof(cs_bad), 0);
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 6);
+    assert(resp[5] == EPD_SCR_ERR_CS_FORBIDDEN);
+    val[1] = upload_script(&sctx, &dctx, read_bad, sizeof(read_bad), 0);
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 6);
+    assert(resp[5] == EPD_DIAG_ERR_INVALID_PARAM);
+    val[1] = upload_script(&sctx, &dctx, select_bad, sizeof(select_bad), 0);
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 6);
+    assert(resp[5] == EPD_DIAG_ERR_INVALID_PARAM);
+    assert(m_phys_calls == 0U);
+}
+
 int main(void)
 {
+    test_script_hwspi_switch_and_long_busy_timeout();
+    test_script_hwspi_rejects_bad_framing();
     test_validation_errors();
     test_dry_run_zero_phys_calls_and_delay();
     test_physical_arm_expiry_continuous_cs_and_wait_busy();

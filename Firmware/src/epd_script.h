@@ -11,8 +11,8 @@
 #define EPD_SCR_MAX_SPI_PER_INST      16U
 #define EPD_SCR_MAX_SPI_PER_TICK      4U
 #define EPD_SCR_MAX_DELAY_MS          2000U
-#define EPD_SCR_MAX_BUSY_TIMEOUT_MS   2000U
-#define EPD_SCR_GLOBAL_TIMEOUT_MS     10000U
+#define EPD_SCR_MAX_BUSY_TIMEOUT_MS   25000U
+#define EPD_SCR_GLOBAL_TIMEOUT_MS     45000U
 #define EPD_SCR_ARM_TIMEOUT_MS        10000U
 
 /* Capability flags (C0 byte 11) */
@@ -22,12 +22,14 @@
 #define EPD_SCR_CAP_PB5_SCRIPT        0x08U
 #define EPD_SCR_CAP_INLINE_READ       0x10U
 #define EPD_SCR_CAP_READ_OBSERVE      0x20U
+#define EPD_SCR_CAP_SPI_BACKEND       0x40U
 
 /* Script status flags (C5 byte 10) */
 #define EPD_SCR_FLAG_BUSY_SIMULATED   0x01U
 #define EPD_SCR_FLAG_PHYS_ARMED       0x02U
 #define EPD_SCR_FLAG_CS_LOW           0x04U
 #define EPD_SCR_FLAG_LAST_BUSY_HIGH   0x08U
+#define EPD_SCR_FLAG_HW_SPI_SELECTED  0x10U
 
 /* Bytecode opcodes */
 #define EPD_SCR_OP_SPI_CMD            0x01U
@@ -39,6 +41,9 @@
 #define EPD_SCR_OP_CS_END             0x07U
 #define EPD_SCR_OP_SET_PB5            0x08U  /* 0=float, 1=drive LOW; opt-in */
 #define EPD_SCR_OP_SPI_READ           0x09U  /* RX_LEN DC HAS_CMD CMD CS_FRAMING */
+#define EPD_SCR_OP_SET_SPI_BACKEND    0x0AU  /* 0=SW (default), 1=HW shared PB6 */
+#define EPD_SCR_SPI_SOFTWARE          0U
+#define EPD_SCR_SPI_HARDWARE          1U
 #define EPD_SCR_OP_END                0xFFU
 
 /* BLE protocol opcodes (0x40..0x47 / 0xC0..0xC7) */
@@ -102,6 +107,7 @@ typedef struct {
     uint8_t script_id;
     uint8_t next_script_id;
     uint8_t run_mode;
+    uint8_t spi_backend;       /* Script-controlled; SW by default each run */
     uint8_t has_crc;
     uint16_t expected_crc;
     uint16_t expected_len;

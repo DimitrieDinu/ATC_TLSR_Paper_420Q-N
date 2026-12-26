@@ -168,6 +168,7 @@ static uint8_t scr_validate_buffer(
 
     uint16_t off = 0U;
     uint8_t cs_low = 0U;
+    uint8_t selected_spi = EPD_SCR_SPI_SOFTWARE;
     uint8_t inst_count = 0U;
     uint8_t saw_end = 0U;
 
@@ -225,10 +226,25 @@ static uint8_t scr_validate_buffer(
                 payload[1] > EPD_DIAG_TYPE_DATA ||
                 payload[2] > 1U ||
                 payload[4] > EPD_DIAG_READ_CS_SPLIT ||
-                (!payload[2] && payload[4] == EPD_DIAG_READ_CS_SPLIT)) {
+                (!payload[2] && payload[4] == EPD_DIAG_READ_CS_SPLIT) ||
+                /* Hardware backend uses CMD+DATA read protocol only. */
+                (selected_spi == EPD_SCR_SPI_HARDWARE &&
+                 (payload[1] != EPD_DIAG_TYPE_DATA || payload[2] != 1U))) {
                 *out_err_off = off;
                 return EPD_DIAG_ERR_INVALID_PARAM;
             }
+            break;
+
+        case EPD_SCR_OP_SET_SPI_BACKEND:
+            if (len != 1U || payload[0] > EPD_SCR_SPI_HARDWARE) {
+                *out_err_off = off;
+                return EPD_DIAG_ERR_INVALID_PARAM;
+            }
+            if (cs_low) {
+                *out_err_off = off;
+                return EPD_SCR_ERR_CS_FORBIDDEN;
+            }
+            selected_spi = payload[0];
             break;
 
         case EPD_SCR_OP_SET_PB5:
@@ -281,6 +297,11 @@ static uint8_t scr_validate_buffer(
         }
 
         case EPD_SCR_OP_CS_BEGIN:
+            /* HW backend owns CS per frame; explicit framing is SW-only. */
+            if (selected_spi == EPD_SCR_SPI_HARDWARE) {
+                *out_err_off = off;
+                return EPD_SCR_ERR_CS_FORBIDDEN;
+            }
             if (len != 0U) {
                 *out_err_off = off;
                 return EPD_SCR_ERR_BAD_LENGTH;
@@ -353,6 +374,7 @@ void epd_script_ctx_init(epd_script_ctx_t *ctx)
     ctx->script_id = 0U;
     ctx->next_script_id = 1U;
     ctx->run_mode = EPD_SCR_MODE_DRY_RUN;
+    ctx->spi_backend = EPD_SCR_SPI_SOFTWARE;
     ctx->has_crc = 0U;
     ctx->expected_crc = 0U;
     ctx->expected_len = 0U;
@@ -457,7 +479,7 @@ uint8_t epd_script_handle_command_with_hal(
         resp[8] = (uint8_t)((EPD_SCR_MAX_DELAY_MS >> 8) & 0xFFU);
         resp[9] = (uint8_t)(EPD_SCR_MAX_BUSY_TIMEOUT_MS & 0xFFU);
         resp[10] = (uint8_t)((EPD_SCR_MAX_BUSY_TIMEOUT_MS >> 8) & 0xFFU);
-        resp[11] = (uint8_t)(EPD_SCR_CAP_DRY_RUN | EPD_SCR_CAP_CRC16 | EPD_SCR_CAP_EXPLICIT_ARM | EPD_SCR_CAP_PB5_SCRIPT | EPD_SCR_CAP_INLINE_READ | EPD_SCR_CAP_READ_OBSERVE);
+        resp[11] = (uint8_t)(EPD_SCR_CAP_DRY_RUN | EPD_SCR_CAP_CRC16 | EPD_SCR_CAP_EXPLICIT_ARM | EPD_SCR_CAP_PB5_SCRIPT | EPD_SCR_CAP_INLINE_READ | EPD_SCR_CAP_READ_OBSERVE | EPD_SCR_CAP_SPI_BACKEND);
         return 12U;
     }
 
@@ -668,9 +690,18 @@ uint8_t epd_script_handle_command_with_hal(
             while (inspect_off < ctx->expected_len) {
                 uint8_t sop = ctx->buf[inspect_off];
                 uint8_t slen = ctx->buf[inspect_off + 1U];
+                if (sop == EPD_SCR_OP_SET_SPI_BACKEND &&
+                    ctx->buf[inspect_off + 2U] == EPD_SCR_SPI_HARDWARE &&
+                    (hal->hw_spi_write == 0 || hal->hw_spi_read == 0 ||
+                     diag_ctx == 0)) {
+                    return scr_error(resp, resp_max_len, EPD_DIAG_ERR_FORBIDDEN);
+                }
+                /* SW-SPI reads need GPIO turnaround. HW reads use the
+                 * independent peripheral callbacks. */
                 if (sop == EPD_SCR_OP_SPI_READ &&
                     (diag_ctx == 0 || hal->set_mosi_input == 0 ||
-                     hal->set_mosi_output == 0 || hal->read_mosi == 0)) {
+                     hal->set_mosi_output == 0 || hal->read_mosi == 0) &&
+                    hal->hw_spi_read == 0) {
                     return scr_error(resp, resp_max_len, EPD_DIAG_ERR_FORBIDDEN);
                 }
                 if (sop == EPD_SCR_OP_SET_PB5) {
@@ -704,6 +735,7 @@ uint8_t epd_script_handle_command_with_hal(
             return 0U;
         }
         ctx->run_mode = mode;
+        ctx->spi_backend = EPD_SCR_SPI_SOFTWARE;
         ctx->state = EPD_SCR_STATE_RUNNING;
         ctx->pc = 0U;
         ctx->err_offset = 0U;
@@ -750,6 +782,9 @@ uint8_t epd_script_handle_command_with_hal(
         }
         if (ctx->last_busy_level) {
             flags |= EPD_SCR_FLAG_LAST_BUSY_HIGH;
+        }
+        if (ctx->spi_backend == EPD_SCR_SPI_HARDWARE) {
+            flags |= EPD_SCR_FLAG_HW_SPI_SELECTED;
         }
         uint16_t report_pc = (ctx->state == EPD_SCR_STATE_ERROR) ? ctx->err_offset : ctx->pc;
         resp[0] = EPD_SCR_RSP_STATUS;
@@ -964,9 +999,32 @@ void epd_script_process_with_hal(
             ctx->pc = (uint16_t)(ctx->pc + 2U);
             break;
 
+        case EPD_SCR_OP_SET_SPI_BACKEND:
+            /* Validation guarantees backend switches only with CS HIGH. */
+            ctx->spi_backend = payload[0];
+            ctx->inst_done++;
+            ctx->pc = (uint16_t)(ctx->pc + 2U + len);
+            break;
+
         case EPD_SCR_OP_SPI_CMD:
         case EPD_SCR_OP_SPI_DATA: {
             uint8_t dc = (op == EPD_SCR_OP_SPI_DATA) ? 1U : 0U;
+            if (ctx->spi_backend == EPD_SCR_SPI_HARDWARE) {
+                /* A complete frame per instruction; HW HAL owns CS.
+                 * Do not bitbang CLK, and never toggle CS separately. */
+                if (!is_dry) {
+                    uint8_t err = hal->hw_spi_write(dc, payload, len);
+                    if (err != EPD_DIAG_OK) {
+                        scr_abort_internal(ctx, diag_ctx, hal, EPD_SCR_STATE_ERROR, err);
+                        return;
+                    }
+                }
+                ctx->spi_bytes_sent = (uint16_t)(ctx->spi_bytes_sent + len);
+                ctx->inst_done++;
+                ctx->pc = (uint16_t)(ctx->pc + 2U + len);
+                /* A single bounded peripheral operation per scheduler turn. */
+                return;
+            }
             if (ctx->spi_offset == 0U) {
                 if (is_dry) {
                     ctx->dry_clk = 0U;
@@ -1028,10 +1086,15 @@ void epd_script_process_with_hal(
                 }
                 ctx->read_simulated = 1U;
             } else {
-                uint8_t err = epd_diag_spi_read_frame_phys_observed(
-                    payload[2], payload[3], payload[1], rx_len,
-                    payload[4], ctx->read_buf, diag_ctx, hal,
-                    &ctx->read_observation);
+                uint8_t err;
+                if (ctx->spi_backend == EPD_SCR_SPI_HARDWARE) {
+                    err = hal->hw_spi_read(payload[3], rx_len, payload[4], ctx->read_buf);
+                } else {
+                    err = epd_diag_spi_read_frame_phys_observed(
+                        payload[2], payload[3], payload[1], rx_len,
+                        payload[4], ctx->read_buf, diag_ctx, hal,
+                        &ctx->read_observation);
+                }
                 if (err != EPD_DIAG_OK) {
                     ctx->read_valid = 0U;
                     ctx->read_len = 0U;
@@ -1041,7 +1104,7 @@ void epd_script_process_with_hal(
                 }
                 ctx->read_simulated = 0U;
             }
-            ctx->read_has_observation = is_dry ? 0U : 1U;
+            ctx->read_has_observation = (is_dry || ctx->spi_backend == EPD_SCR_SPI_HARDWARE) ? 0U : 1U;
             ctx->read_framing = payload[4];
             ctx->read_len = rx_len;
             ctx->read_valid = 1U;
