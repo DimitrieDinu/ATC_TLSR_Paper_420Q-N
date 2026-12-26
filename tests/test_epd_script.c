@@ -854,8 +854,43 @@ static void test_script_io_trace_and_fixed_tick_timeout(void)
     assert(resp[1] == EPD_DIAG_ERR_FORBIDDEN && m_phys_calls == 0U);
 }
 
+static void test_script_io_trace_dry_run_and_validation(void)
+{
+    epd_script_ctx_t sctx;
+    epd_diag_ctx_t dctx;
+    uint8_t resp[20], sid;
+    uint8_t val[] = {EPD_SCR_CMD_VALIDATE, 0U};
+    uint8_t dry[] = {EPD_SCR_CMD_RUN, 0U, EPD_SCR_MODE_DRY_RUN};
+    uint8_t trace[] = {EPD_SCR_CMD_READ_IO_TRACE, 0U, 0U};
+    const uint8_t code[] = {
+        EPD_SCR_OP_SAMPLE_IO, 1, 0x21, EPD_SCR_OP_END, 0
+    };
+    const uint8_t bad[] = {
+        EPD_SCR_OP_CS_BEGIN, 0,
+        EPD_SCR_OP_SAMPLE_IO, 1, 1,
+        EPD_SCR_OP_CS_END, 0, EPD_SCR_OP_END, 0
+    };
+    epd_script_ctx_init(&sctx);
+    epd_diag_ctx_init(&dctx);
+    reset_mock();
+    sid = upload_script(&sctx, &dctx, code, sizeof(code), 1U);
+    val[1] = dry[1] = trace[1] = sid;
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 7);
+    assert(epd_script_handle_command_with_hal(dry, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
+    assert(sctx.state == EPD_SCR_STATE_COMPLETED && m_phys_calls == 0U);
+    assert(epd_script_handle_command_with_hal(trace, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 10);
+    assert(resp[6] == 0x21U && resp[9] & 0x80U); /* simulated */
+    sid = upload_script(&sctx, &dctx, bad, sizeof(bad), 0U);
+    val[1] = sid;
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 6);
+    assert(resp[5] == EPD_SCR_ERR_CS_FORBIDDEN);
+    assert(m_phys_calls == 0U);
+}
+
 int main(void)
 {
+    test_script_io_trace_dry_run_and_validation();
     test_script_io_trace_and_fixed_tick_timeout();
     test_script_hwspi_switch_and_long_busy_timeout();
     test_script_hwspi_rejects_bad_framing();
