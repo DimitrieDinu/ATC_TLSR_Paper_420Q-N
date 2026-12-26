@@ -121,7 +121,7 @@ uint8_t epd_panel_hwspi_read_frame(uint8_t command, uint8_t len,
 {
     uint8_t i, status = 0U;
     if (out == 0 || len == 0U || len > 8U || split_cs > 1U) return SPI_FAIL;
-    hw_begin();
+    if (!hw_session_active) hw_begin();
     gpio_write(HW_DC, 0);
     gpio_write(HW_CS, 0);
     status = hw_write_byte(command);
