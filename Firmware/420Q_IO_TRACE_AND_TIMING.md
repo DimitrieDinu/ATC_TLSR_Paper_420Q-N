@@ -58,6 +58,12 @@ timeout (TAG FD). These do not inject SPI clocks.
   Reply `CB SID STATE TICKS_PER_MS_LO HI RAW_TICK_0..3
   RUN_ELAPSED_MS_LO HI WAIT_ELAPSED_MS_LO HI` (13 bytes).
   Expect `TICKS_PER_MS = 80 3E` (little-endian 16000).
+- `4C`: extended script capabilities (`CC 01 03`: bit 0 = factory SPI `0x0C`,
+  bit 1 = register-level GPIO telemetry `0x0D` / `0x4D`).
+- `4D SID INDEX`: versioned extended GPIO register snapshot (`CD`, 20 bytes),
+  distinguishing `IN`, `OUT`, raw `OEN` (`0`=enabled), `IE` (analog `0xBD` for
+  Port B), `FUNC` (`AS_GPIO`), 2-bit `MUX`, 2-bit analog `PULL`, and `SPI_MUX`.
+  See `docs/phase6_gpio_reg_telemetry.md` and `tools/decode_gpio_reg_trace.py`.
 - `45`: script status.
   BUSY timeout should report state 07, error 1C, and auto-release PB5.
 - `46`: emergency abort of a currently executing script.

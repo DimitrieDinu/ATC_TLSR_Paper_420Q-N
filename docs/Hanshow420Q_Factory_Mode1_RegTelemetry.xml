@@ -1,0 +1,239 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Hanshow 420Q-M / 420Q-N: Factory Mode-1 Power-On + Extended GPIO Register Telemetry
+  ====================================================================================
+  Exercises factory cold-start steps 00 -> 01 -> 02 -> 03 -> 05 (PB5 LOW, 10 ms,
+  persistent factory HW-SPI init, two PD4 RESET pulses, 20 s PA1 HIGH BUSY wait)
+  while capturing MCU register-level snapshots (0x0D / 0x4D -> 0xCD) at tags 00..07
+  plus automatic BUSY-wait tags FE (entry) and FC/FF (ready/timeout).
+
+  Script length: 84 bytes (0x0054), CRC16-CCITT: 0x3C0C (LE: 0C 3C), 23 instructions.
+  All 0xCD observations are MCU register observations, NOT PCB voltage measurements.
+
+  IMPORTANT FIXED-SID NOTE:
+  This macro sends CLEAR (47) immediately before BEGIN (41), which resets
+  next_script_id to 1 so BEGIN returns SID=01 deterministically. Because nRF Connect
+  static XML macros cannot dynamically parse the C1 response byte, subsequent writes
+  use SID=01. If CLEAR (47) fails (e.g. a script is already running), abort (46) and
+  re-run; do not ignore a C1 SID != 01.
+
+  No SPI readback queries (48/49) are issued because this diagnostic script stops at
+  the first BUSY gate and performs zero SPI transfers.
+-->
+<macro name="420Q Factory Mode-1 + GPIO Reg Telemetry" icon="PLAY">
+    <set-notification description="Enable notifications on 0x1F1F"
+                      service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+                      characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+                      value="true"/>
+    <sleep description="Wait for CCCD subscription" timeout="250"/>
+
+    <write description="Ping (expect 81 50 4F 4E 47)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="01"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait for PONG" timeout="250"/>
+
+    <write description="Query base script CAPS (expect C0 ... FF)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="40"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait for C0" timeout="250"/>
+
+    <write description="Query extended script CAPS (expect CC 01 03: factory SPI + reg trace)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="4C"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait for CC 01 03" timeout="250"/>
+
+    <write description="Clear prior script context so next SID=01 (expect C7 00 00)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="47"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait for C7" timeout="250"/>
+
+    <write description="BEGIN 84-byte script with CRC16=0x3C0C (expect C1 01 01 00)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="4154000C3C"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait for C1" timeout="250"/>
+
+    <write description="APPEND chunk 1/6 (offset 0, 15 bytes)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="420100000F0D02007F0801010D02017F03020A00"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait for C2" timeout="200"/>
+
+    <write description="APPEND chunk 2/6 (offset 15, 15 bytes)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="42010F000F0C01010D02027F0401010302140004"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait for C2" timeout="200"/>
+
+    <write description="APPEND chunk 3/6 (offset 30, 15 bytes)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="42011E000F01000D02037F0302C8000401010D02"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait for C2" timeout="200"/>
+
+    <write description="APPEND chunk 4/6 (offset 45, 15 bytes)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="42012D000F047F030214000401000D02057F0302"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait for C2" timeout="200"/>
+
+    <write description="APPEND chunk 5/6 (offset 60, 15 bytes)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="42013C000FC8000401010D02067F030214000D02"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait for C2" timeout="200"/>
+
+    <write description="APPEND chunk 6/6 (offset 75, 9 bytes)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="42014B0009077F050301204EFF00"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait for C2" timeout="200"/>
+
+    <write description="VALIDATE script SID=01 (expect C3 01 02 17 54 00 00)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="4301"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait for C3" timeout="250"/>
+
+    <write description="ARM physical execution for SID=01 (expect C4 01 02 02 00)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="440102"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait for C4 ARM" timeout="250"/>
+
+    <write description="RUN physical execution for SID=01 (expect C4 01 03 01 00)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="440101"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait 1.5 s (past ~470 ms reset sequence, into WAIT_BUSY)" timeout="1500"/>
+
+    <write description="Mid-wait clock telemetry (expect CB ... 80 3E for 16 MHz timer)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="4B"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait for CB" timeout="250"/>
+
+    <write description="Mid-wait script status (expect C5 01 04 ... WAITING or 05 COMPLETED)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="45"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait 20.5 s for BUSY wait to finish or time out cleanly" timeout="20500"/>
+
+    <write description="Final script status (expect C5 01 05 ... 00 OR 07 ... 1C on timeout)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="45"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait for final C5" timeout="250"/>
+
+    <write description="Final clock telemetry (expect CB ...)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="4B"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait for final CB" timeout="250"/>
+
+    <!-- Paginated extended GPIO register trace retrieval (4D SID INDEX -> 20-byte CD) -->
+    <write description="Read reg snapshot 0 (tag 00: before PB5)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="4D0100"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait for CD #0" timeout="200"/>
+
+    <write description="Read reg snapshot 1 (tag 01: after PB5 LOW)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="4D0101"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait for CD #1" timeout="200"/>
+
+    <write description="Read reg snapshot 2 (tag 02: after factory HW-SPI init)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="4D0102"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait for CD #2" timeout="200"/>
+
+    <write description="Read reg snapshot 3 (tag 03: first RESET LOW)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="4D0103"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait for CD #3" timeout="200"/>
+
+    <write description="Read reg snapshot 4 (tag 04: first RESET HIGH)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="4D0104"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait for CD #4" timeout="200"/>
+
+    <write description="Read reg snapshot 5 (tag 05: second RESET LOW)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="4D0105"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait for CD #5" timeout="200"/>
+
+    <write description="Read reg snapshot 6 (tag 06: final RESET HIGH)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="4D0106"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait for CD #6" timeout="200"/>
+
+    <write description="Read reg snapshot 7 (tag 07: before BUSY wait)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="4D0107"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait for CD #7" timeout="200"/>
+
+    <write description="Read reg snapshot 8 (auto tag FE: BUSY-wait entry, or FC if ready immediately)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="4D0108"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait for CD #8" timeout="200"/>
+
+    <write description="Read reg snapshot 9 (auto tag FF: BUSY timeout, or FC: BUSY ready)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="4D0109"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait for CD #9" timeout="200"/>
+
+    <write description="Read reg snapshot 10 (end-of-trace check: expect 5-byte CD with has_entry=0)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="4D010A"
+           type="WRITE_REQUEST"/>
+    <sleep description="Wait for CD end marker" timeout="200"/>
+
+    <write description="Read legacy 4A IO trace (auto BUSY tags FE/FF; backward-compat check)"
+           service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
+           characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
+           value="4A0100"
+           type="WRITE_REQUEST"/>
+</macro>
