@@ -423,7 +423,7 @@ static uint8_t scr_validate_buffer(
 
 uint8_t epd_script_is_command(uint8_t opcode)
 {
-    return (opcode >= EPD_SCR_CMD_CAPS && opcode <= EPD_SCR_CMD_CLOCK_STATUS) ? 1U : 0U;
+    return (opcode >= EPD_SCR_CMD_CAPS && opcode <= EPD_SCR_CMD_EXT_CAPS) ? 1U : 0U;
 }
 
 void epd_script_ctx_init(epd_script_ctx_t *ctx)
