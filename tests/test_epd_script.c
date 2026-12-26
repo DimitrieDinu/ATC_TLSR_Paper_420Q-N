@@ -3,8 +3,12 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifndef EPD_DIAG_HOST_TEST
 #define EPD_DIAG_HOST_TEST
+#endif
+#ifndef EPD_SCRIPT_HOST_TEST
 #define EPD_SCRIPT_HOST_TEST
+#endif
 #include "../Firmware/src/epd_diag.h"
 #include "../Firmware/src/epd_script.h"
 
