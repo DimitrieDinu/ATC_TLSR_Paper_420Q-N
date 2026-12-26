@@ -11,7 +11,8 @@
 
 /*
  * Canonical verified Hanshow 420Q-N EPD GPIO mapping.
- * DO NOT use Telink hardware SPI group B6B7D2D7 (conflicts with PB7 = D/C).
+ * Normal diagnostics use SW SPI. The opt-in HW SPI probe uses group
+ * B6B7D2D7 only transiently, reclaims PB7 as GPIO D/C, and restores SW GPIO.
  * DO NOT touch PA7 (SWire), PB4/PD3 (LEDs), PC5 (unverified enable), or NFC pins.
  */
 #define Q420_EPD_CLK     GPIO_PD7
