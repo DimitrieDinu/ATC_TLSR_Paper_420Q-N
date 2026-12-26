@@ -12,7 +12,7 @@
  * Never touches PB5, PA1 output-enable, PA7/SWire, or unknown rails.
  */
 #define SPI_FAIL 0x20U
-#define HW_TIMEOUT_TICKS (CLOCK_SYS_CLOCK_HZ / 100U) /* 10 ms */
+#define HW_TIMEOUT_TICKS (16U * 1000U * 10U) /* system timer is fixed 16 MHz: 10 ms */
 #define HW_CS GPIO_PD2
 #define HW_DC GPIO_PB7
 #define HW_CLK GPIO_PD7
