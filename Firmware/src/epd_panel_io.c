@@ -78,13 +78,11 @@ static uint8_t hw_write_byte(uint8_t byte)
 static uint8_t hw_read_byte(uint8_t *value)
 {
     uint8_t status;
-    /* SDK read protocol: dummy register read starts 8 SCK cycles. */
-    reg_spi_ctrl |= (FLD_SPI_DATA_OUT_DIS | FLD_SPI_RD);
-    (void)reg_spi_data;
-    status = hw_wait();
-    if (status != 0U) return status;
+    /* After the transaction's one dummy read, each data-register read
+     * clocks exactly one response byte (Telink SDK spi_read convention). */
     *value = reg_spi_data;
-    return hw_wait();
+    status = hw_wait();
+    return status;
 }
 
 uint8_t epd_panel_hwspi_write_frame(uint8_t dc, const uint8_t *data, uint8_t len)
@@ -115,9 +113,15 @@ uint8_t epd_panel_hwspi_read_frame(uint8_t command, uint8_t len,
         if (split_cs) gpio_write(HW_CS, 1);
         gpio_write(HW_DC, 1);
         if (split_cs) gpio_write(HW_CS, 0);
-        for (i = 0U; i < len; ++i) {
-            status = hw_read_byte(&out[i]);
-            if (status != 0U) break;
+        reg_spi_ctrl |= (FLD_SPI_DATA_OUT_DIS | FLD_SPI_RD);
+        /* Prime the hardware receive pipeline once, not once per byte. */
+        (void)reg_spi_data;
+        status = hw_wait();
+        if (status == 0U) {
+            for (i = 0U; i < len; ++i) {
+                status = hw_read_byte(&out[i]);
+                if (status != 0U) break;
+            }
         }
     }
     hw_end();
