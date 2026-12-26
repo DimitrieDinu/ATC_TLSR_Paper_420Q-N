@@ -112,7 +112,7 @@ uint8_t epd_panel_hwspi_write_frame(uint8_t dc, const uint8_t *data, uint8_t len
         status = hw_write_byte(data[i]);
         if (status) break;
     }
-    hw_end();
+    if (!hw_session_active) hw_end();
     return status;
 }
 
