@@ -77,6 +77,8 @@
 #define EPD_SCR_RSP_READ_OBSERVE      0xC9U
 #define EPD_SCR_RSP_READ_IO_TRACE     0xCAU
 #define EPD_SCR_RSP_CLOCK_STATUS      0xCBU
+#define EPD_SCR_RSP_EXT_CAPS          0xCCU
+#define EPD_SCR_EXT_CAP_FACTORY_SPI   0x01U
 
 /* Run / action sub-modes for opcode 0x44 */
 #define EPD_SCR_MODE_DRY_RUN          0x00U
