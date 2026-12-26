@@ -347,8 +347,9 @@ static void test_physical_arm_expiry_continuous_cs_and_wait_busy(void)
     assert(sctx.state == EPD_SCR_STATE_COMPLETED && dctx.state == EPD_DIAG_STATE_IDLE);
     assert(sctx.led_event == EPD_LED_ACTIVITY_DONE_SCR);
 
-    /* WAIT_BUSY timeout test */
+    /* WAIT_BUSY timeout test: completed scripts must be revalidated. */
     m_busy = 1U;
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 7);
     assert(epd_script_handle_command_with_hal(arm, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
     assert(epd_script_handle_command_with_hal(run_phys, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
     epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
@@ -357,6 +358,8 @@ static void test_physical_arm_expiry_continuous_cs_and_wait_busy(void)
     assert(sctx.state == EPD_SCR_STATE_ERROR && sctx.last_err == EPD_SCR_ERR_BUSY_TIMEOUT);
     assert(sctx.led_event == EPD_LED_ACTIVITY_SCR_ERROR && dctx.state == EPD_DIAG_STATE_IDLE);
 
+    /* Revalidate ERROR state before arming another experiment. */
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 7);
     /* Disconnect aborts running script and disarms */
     assert(epd_script_handle_command_with_hal(arm, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
     epd_script_on_disconnect_with_hal(&sctx, &dctx, &mock_hal);
