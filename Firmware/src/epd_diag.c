@@ -6,6 +6,7 @@
 #include "drivers.h"
 #include "drivers/8258/gpio_8258.h"
 #include "epd_script.h"
+#include "epd_panel_io.h"
 #include "gpio_diag.h"
 
 /*
@@ -346,7 +347,7 @@ static void epd_diag_tx_abort_internal(
 
 uint8_t epd_diag_is_command(uint8_t opcode)
 {
-    if (opcode >= EPD_DIAG_CMD_CAPS && opcode <= EPD_DIAG_CMD_POWER_PB5) {
+    if (opcode >= EPD_DIAG_CMD_CAPS && opcode <= EPD_DIAG_CMD_HARDWARE_SPI) {
         return 1U;
     }
     if (opcode >= EPD_TX_CMD_CAPS && opcode <= EPD_TX_CMD_SET_TIMING) {
@@ -673,6 +674,72 @@ uint8_t epd_diag_handle_command_with_hal(
             resp[4U + i] = rx_buf[i];
         }
         return (uint8_t)(4U + rx_len);
+    }
+
+    case EPD_DIAG_CMD_HARDWARE_SPI: {
+        /* Atomic hardware-SPI probe, without changing the existing SW-SPI engine.
+         * 29 00                  capability query
+         * 29 01 TYPE LEN BYTES...  write frame, one CS pulse
+         * 29 02 CMD LEN SPLIT      read frame; SPLIT=1 is factory framing
+         * Never initiates panel power-up, reset, or a full panel refresh.
+         */
+        uint8_t op;
+        uint8_t status;
+        uint8_t i;
+        if (req_len < 2U) {
+            return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
+        }
+        op = req[1];
+        if (op == 0U) {
+            if (req_len != 2U || resp_max_len < 3U) {
+                return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
+            }
+            resp[0] = EPD_DIAG_RSP_HARDWARE_SPI;
+            resp[1] = EPD_DIAG_OK;
+            resp[2] = (hal->hw_spi_write != 0 && hal->hw_spi_read != 0) ? 1U : 0U;
+            return 3U;
+        }
+        if (!epd_diag_ctx_is_acquired(ctx)) {
+            return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_NOT_ACQ);
+        }
+        if (epd_diag_ctx_tx_is_active(ctx) ||
+            ctx->state == EPD_DIAG_STATE_BUSY || ctx->queue_count != 0U) {
+            return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_TX_BUSY);
+        }
+        if (op == 1U) {
+            if (req_len < 5U || req[2] > 1U || req[3] == 0U ||
+                req[3] > EPD_DIAG_MAX_DATA_LEN ||
+                req_len != (uint16_t)(4U + req[3])) {
+                return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
+            }
+            if (hal->hw_spi_write == 0 || resp_max_len < 3U) {
+                return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_FORBIDDEN);
+            }
+            status = hal->hw_spi_write(req[2], &req[4], req[3]);
+            resp[0] = EPD_DIAG_RSP_HARDWARE_SPI;
+            resp[1] = status;
+            resp[2] = req[3];
+            return 3U;
+        }
+        if (op == 2U) {
+            uint8_t bytes[EPD_DIAG_MAX_READ_LEN];
+            if (req_len != 5U || req[3] == 0U ||
+                req[3] > EPD_DIAG_MAX_READ_LEN || req[4] > 1U) {
+                return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
+            }
+            if (hal->hw_spi_read == 0 || resp_max_len < (uint8_t)(3U + req[3])) {
+                return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_FORBIDDEN);
+            }
+            status = hal->hw_spi_read(req[2], req[3], req[4], bytes);
+            resp[0] = EPD_DIAG_RSP_HARDWARE_SPI;
+            resp[1] = status;
+            resp[2] = req[3];
+            for (i = 0U; i < req[3]; ++i) {
+                resp[3U + i] = (status == EPD_DIAG_OK) ? bytes[i] : 0xFFU;
+            }
+            return (uint8_t)(3U + req[3]);
+        }
+        return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_PARAM);
     }
 
     case EPD_DIAG_CMD_POWER_PB5: {
@@ -1218,6 +1285,8 @@ static const epd_diag_hal_t telink_epd_hal = {
     .read_mosi = telink_epd_read_mosi,
     .set_pb5_floating = telink_epd_set_pb5_floating,
     .set_pb5_output_low = telink_epd_set_pb5_output_low,
+    .hw_spi_write = epd_panel_hwspi_write_frame,
+    .hw_spi_read = epd_panel_hwspi_read_frame,
 };
 
 void epd_diag_init(void)
@@ -1262,7 +1331,7 @@ _attribute_ram_code_ uint8_t epd_diag_handle_command(
         uint8_t op = req[0];
         if (op == EPD_DIAG_CMD_ACQUIRE || op == EPD_DIAG_CMD_QUEUE_SPI ||
             op == EPD_DIAG_CMD_SET_RESET || op == EPD_DIAG_CMD_RELEASE ||
-            op == EPD_DIAG_CMD_READ_SPI ||
+            op == EPD_DIAG_CMD_READ_SPI || op == EPD_DIAG_CMD_HARDWARE_SPI ||
             (op == EPD_DIAG_CMD_POWER_PB5 &&
              (req_len < 2U || req[1] != EPD_DIAG_PB5_OP_QUERY)) ||
             op == EPD_TX_CMD_BEGIN || op == EPD_TX_CMD_APPEND ||
