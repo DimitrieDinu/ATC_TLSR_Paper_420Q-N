@@ -1203,6 +1203,10 @@ static void telink_epd_acquire_pins_safe(void)
 
 static void telink_epd_release_pins_safe(void)
 {
+    /* In factory mode-1 the peripheral is configured before RESET.
+     * Disable it BEFORE floating GPIOs, including on abort/disconnect. */
+    epd_panel_hwspi_end_session();
+    gpio_setup_up_down_resistor(Q420_EPD_RESET, PM_PIN_UP_DOWN_FLOAT);
     telink_set_floating_input(Q420_EPD_CS);
     telink_set_floating_input(Q420_EPD_CLK);
     telink_set_floating_input(Q420_EPD_MOSI);
