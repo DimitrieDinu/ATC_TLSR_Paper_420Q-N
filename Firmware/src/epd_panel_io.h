@@ -22,6 +22,11 @@ typedef struct {
  * These return 0 on success; 0x20 on SPI timeout/error.
  * Calls require GPIO ownership held by the diagnostic engine (0x21).
  */
+/* Factory mode-1 pre-RESET peripheral init; keeps SPI configured while idle.
+ * The script owner must clean up on completion/timeout/disconnect. */
+void epd_panel_hwspi_init_session(void);
+void epd_panel_hwspi_end_session(void);
+
 uint8_t epd_panel_hwspi_write_frame(uint8_t dc, const uint8_t *data, uint8_t len);
 uint8_t epd_panel_hwspi_read_frame(uint8_t command, uint8_t len,
                                     uint8_t split_cs, uint8_t *out);
