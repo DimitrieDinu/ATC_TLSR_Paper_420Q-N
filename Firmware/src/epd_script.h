@@ -14,6 +14,7 @@
 #define EPD_SCR_MAX_BUSY_TIMEOUT_MS   25000U
 #define EPD_SCR_GLOBAL_TIMEOUT_MS     45000U
 #define EPD_SCR_ARM_TIMEOUT_MS        10000U
+#define EPD_SCR_IO_TRACE_CAP          16U
 
 /* Capability flags (C0 byte 11) */
 #define EPD_SCR_CAP_DRY_RUN           0x01U
@@ -23,6 +24,7 @@
 #define EPD_SCR_CAP_INLINE_READ       0x10U
 #define EPD_SCR_CAP_READ_OBSERVE      0x20U
 #define EPD_SCR_CAP_SPI_BACKEND       0x40U
+#define EPD_SCR_CAP_IO_TRACE          0x80U
 
 /* Script status flags (C5 byte 10) */
 #define EPD_SCR_FLAG_BUSY_SIMULATED   0x01U
@@ -42,6 +44,7 @@
 #define EPD_SCR_OP_SET_PB5            0x08U  /* 0=float, 1=drive LOW; opt-in */
 #define EPD_SCR_OP_SPI_READ           0x09U  /* RX_LEN DC HAS_CMD CMD CS_FRAMING */
 #define EPD_SCR_OP_SET_SPI_BACKEND    0x0AU  /* 0=SW (default), 1=HW shared PB6 */
+#define EPD_SCR_OP_SAMPLE_IO          0x0BU  /* one-byte user tag, 00..FB */
 #define EPD_SCR_SPI_SOFTWARE          0U
 #define EPD_SCR_SPI_HARDWARE          1U
 #define EPD_SCR_OP_END                0xFFU
@@ -57,6 +60,8 @@
 #define EPD_SCR_CMD_CLEAR             0x47U
 #define EPD_SCR_CMD_READ_RESULT       0x48U
 #define EPD_SCR_CMD_READ_OBSERVE      0x49U
+#define EPD_SCR_CMD_READ_IO_TRACE     0x4AU
+#define EPD_SCR_CMD_CLOCK_STATUS      0x4BU
 
 #define EPD_SCR_RSP_CAPS              0xC0U
 #define EPD_SCR_RSP_BEGIN             0xC1U
@@ -68,6 +73,8 @@
 #define EPD_SCR_RSP_CLEAR             0xC7U
 #define EPD_SCR_RSP_READ_RESULT       0xC8U
 #define EPD_SCR_RSP_READ_OBSERVE      0xC9U
+#define EPD_SCR_RSP_READ_IO_TRACE     0xCAU
+#define EPD_SCR_RSP_CLOCK_STATUS      0xCBU
 
 /* Run / action sub-modes for opcode 0x44 */
 #define EPD_SCR_MODE_DRY_RUN          0x00U
@@ -101,6 +108,12 @@
 #define EPD_SCR_ERR_GLOBAL_TIMEOUT    0x1DU
 #define EPD_SCR_ERR_ABORTED           0x1EU
 #define EPD_SCR_ERR_MAX_INST          0x1FU
+
+typedef struct {
+    uint16_t elapsed_ms;
+    uint8_t tag;
+    uint8_t levels; /* bit7: dry-run marker; bits 0..6 per HAL read_panel_pin_mask */
+} epd_scr_io_sample_t;
 
 typedef struct {
     uint8_t state;
@@ -143,6 +156,10 @@ typedef struct {
     uint32_t run_start_tick;
     uint32_t wait_start_tick;
     uint32_t wait_timeout_ticks;
+    uint8_t io_trace_count;
+    uint8_t io_trace_overflow;
+    uint8_t run_has_started;
+    epd_scr_io_sample_t io_trace[EPD_SCR_IO_TRACE_CAP];
 
     /* Isolated dry-run counters */
     uint8_t dry_cs;
