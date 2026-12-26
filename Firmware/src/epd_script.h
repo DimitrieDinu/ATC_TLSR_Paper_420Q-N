@@ -45,6 +45,7 @@
 #define EPD_SCR_OP_SPI_READ           0x09U  /* RX_LEN DC HAS_CMD CMD CS_FRAMING */
 #define EPD_SCR_OP_SET_SPI_BACKEND    0x0AU  /* 0=SW (default), 1=HW shared PB6 */
 #define EPD_SCR_OP_SAMPLE_IO          0x0BU  /* one-byte user tag, 00..FB */
+#define EPD_SCR_OP_FACTORY_SPI_SETUP  0x0CU  /* 01=init before RESET, 00=stop */
 #define EPD_SCR_SPI_SOFTWARE          0U
 #define EPD_SCR_SPI_HARDWARE          1U
 #define EPD_SCR_OP_END                0xFFU
