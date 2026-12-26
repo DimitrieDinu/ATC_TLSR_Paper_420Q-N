@@ -65,7 +65,11 @@ static void hw_end(void)
     gpio_set_func(HW_DC, AS_GPIO);
     gpio_set_input_en(HW_DC, 1);
     gpio_set_output_en(HW_DC, 1);
+    /* spi_masterCSpin_select() disabled PD2 input buffer; restore SW-SPI ownership. */
     gpio_write(HW_CS, 1);
+    gpio_set_func(HW_CS, AS_GPIO);
+    gpio_set_input_en(HW_CS, 1);
+    gpio_set_output_en(HW_CS, 1);
 }
 
 static uint8_t hw_write_byte(uint8_t byte)
@@ -112,6 +116,8 @@ uint8_t epd_panel_hwspi_write_frame(uint8_t dc, const uint8_t *data, uint8_t len
         status = hw_write_byte(data[i]);
         if (status) break;
     }
+    /* Always deassert CS when idle, even during a persistent session. */
+    gpio_write(HW_CS, 1);
     if (!hw_session_active) hw_end();
     return status;
 }
@@ -140,6 +146,9 @@ uint8_t epd_panel_hwspi_read_frame(uint8_t command, uint8_t len,
             }
         }
     }
+    /* Always deassert CS and return SPI ctrl to idle write-ready state. */
+    gpio_write(HW_CS, 1);
+    reg_spi_ctrl &= (uint8_t)~(FLD_SPI_DATA_OUT_DIS | FLD_SPI_RD);
     if (!hw_session_active) hw_end();
     return status;
 }
