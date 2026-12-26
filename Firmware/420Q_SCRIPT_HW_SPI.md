@@ -109,3 +109,38 @@ validation/dry-run first. Do not transplant 437Q waveforms or command bytes.
 
 This firmware's binary and host tests cover scripted access. Physical
 hardware behavior is not yet validated.
+
+## Factory Mode-1 pre-RESET peripheral setup test (26 December 2026)
+
+New script opcode `0C 01 01` performs the **factory slot 02**
+bus initialization *before RESET*, leaving the peripheral enabled:
+SPI mode 0, divider 2, pin group B6B7D2D7, shared PB6 input/output,
+PB7 reclaimed as D/C GPIO, CS=HIGH, PD4=HIGH with 10 kΩ internal
+pull-up, PA1 configured as floating input. `0C 01 00` explicitly
+releases the persistent SPI peripheral; end, abort, disconnect and
+BUSY timeout also release it automatically **before** floating pins.
+
+`4C` is a read-only extended-capabilities query: expect
+`CC 01 01`, where the final bit 0 indicates script opcode 0x0C.
+The original `40` capability byte is fully occupied; it is not
+overloaded or changed. Existing scripts remain backward compatible.
+
+The additional opcode is optional in scripts: no panel startup, SPI
+initialization, PB5 change or reset occurs at boot. Only an armed
+physical script may execute it. A dry-run never calls the hardware.
+
+The next test script runs stock steps `00 → 01 → 02 → 03 → 05`:
+power PB5 LOW; delay 10 ms; factory SPI init/pull-up; reset HIGH
+20 ms, LOW 200 ms, HIGH 20 ms, LOW 200 ms, HIGH 20 ms; then wait
+for PA1 HIGH up to 20 seconds, collecting script GPIO samples.
+It intentionally **does not run the profile-11 register initialization**
+because we are isolating the first READY gate. The factory itself
+uses a *soft* BUSY timeout and proceeds; the diagnostic script safely
+aborts if BUSY is still LOW. This is not a literal replay of factory
+boot's general GPIO setup, because the diagnostic engine first acquires
+and preloads its GPIO pins.
+
+Use `Hanshow420Q_Factory_Mode1_PowerOn.xml` with a freshly flashed
+firmware containing `0x0C`. Do not run that macro on the previous
+firmware: `C3` validation will reject unknown opcode 0x0C.
+
