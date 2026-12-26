@@ -224,6 +224,9 @@ typedef struct {
     /* Optional one-shot hardware-SPI backend; null in pure host fixtures. */
     uint8_t (*hw_spi_write)(uint8_t dc, const uint8_t *bytes, uint8_t count);
     uint8_t (*hw_spi_read)(uint8_t command, uint8_t count, uint8_t split_cs, uint8_t *out);
+    /* Read-only 420Q panel pin levels, bit order: PA1 BUSY, PD4 RESET,
+     * PB5 PWR, PD2 CS, PB7 DC, PB6 SDA, PD7 SCK. Never samples PA7. */
+    uint8_t (*read_panel_pin_mask)(void);
 } epd_diag_hal_t;
 
 /* Returns 1 if opcode is in 0x20..0x28 or 0x30..0x36. */
