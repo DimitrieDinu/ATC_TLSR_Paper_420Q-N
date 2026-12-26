@@ -17,14 +17,15 @@
   use SID=01. If CLEAR (47) fails (e.g. a script is already running), abort (46) and
   re-run; do not ignore a C1 SID != 01.
 
-  No SPI readback queries (48/49) are issued because this diagnostic script stops at
+  nRF Connect for Android macros require write-descriptor for CCCD notifications;\n  set-notification is NOT a supported macro element.\n\n  No SPI readback queries (48/49) are issued because this diagnostic script stops at
   the first BUSY gate and performs zero SPI transfers.
 -->
-<macro name="420Q Factory Mode-1 + GPIO Reg Telemetry" icon="PLAY">
-    <set-notification description="Enable notifications on 0x1F1F"
+<macro name="420Q Factory Mode-1 + GPIO Reg Telemetry (fixed CCCD)" icon="PLAY">
+    <write-descriptor description="Enable 0x1F1F notifications using CCCD 0x2902"
                       service-uuid="00001f10-0000-1000-8000-00805f9b34fb"
                       characteristic-uuid="00001f1f-0000-1000-8000-00805f9b34fb"
-                      value="true"/>
+                      uuid="00002902-0000-1000-8000-00805f9b34fb"
+                      value="0100"/>
     <sleep description="Wait for CCCD subscription" timeout="250"/>
 
     <write description="Ping (expect 81 50 4F 4E 47)"
