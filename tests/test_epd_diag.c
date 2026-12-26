@@ -3,7 +3,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifndef EPD_DIAG_HOST_TEST
 #define EPD_DIAG_HOST_TEST
+#endif
 #include "../Firmware/src/epd_diag.h"
 
 #define MAX_CAPTURE 1024
@@ -195,7 +197,7 @@ static uint8_t m_read_mosi(void)
 static void m_set_clk(uint8_t lvl)
 {
     mock_clk_calls++;
-    if (!prev_clk && lvl) {
+    if (!prev_clk && lvl && !mock_mosi_is_input) {
         shift_reg = (uint8_t)((shift_reg << 1) | (mock_mosi ? 1U : 0U));
         shift_bits++;
         if (shift_bits == 8U && cap_count < MAX_CAPTURE) {
