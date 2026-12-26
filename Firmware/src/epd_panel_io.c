@@ -140,6 +140,6 @@ uint8_t epd_panel_hwspi_read_frame(uint8_t command, uint8_t len,
             }
         }
     }
-    hw_end();
+    if (!hw_session_active) hw_end();
     return status;
 }
