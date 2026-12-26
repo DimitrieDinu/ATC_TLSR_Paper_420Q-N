@@ -29,6 +29,8 @@ static uint8_t hw_wait(void)
     return 0U;
 }
 
+static uint8_t hw_session_active;
+
 static void hw_begin(void)
 {
     gpio_write(HW_CS, 1);
