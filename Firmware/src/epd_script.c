@@ -290,6 +290,13 @@ static uint8_t scr_validate_buffer(
             selected_spi = payload[0];
             break;
 
+        case EPD_SCR_OP_FACTORY_SPI_SETUP:
+            if (len != 1U || payload[0] > 1U || cs_low) {
+                *out_err_off = off;
+                return EPD_DIAG_ERR_INVALID_PARAM;
+            }
+            break;
+
         case EPD_SCR_OP_SAMPLE_IO:
             if (len != 1U || payload[0] >= SCR_TAG_BUSY_READY) {
                 *out_err_off = off;
