@@ -1280,7 +1280,8 @@ static const epd_diag_hal_t telink_epd_hal = {
     .delay_half_bit = telink_epd_delay_half_bit,
     .delay_half_bit_us = telink_epd_delay_half_bit_us,
     .get_tick = telink_epd_get_tick,
-    .ticks_per_ms = (CLOCK_SYS_CLOCK_HZ / 1000U),
+    /* TLSR8258 system timer is fixed at 16 MHz, even with 24 MHz CPU. */
+    .ticks_per_ms = 16000U,
     .set_mosi_input = telink_epd_set_mosi_input,
     .set_mosi_output = telink_epd_set_mosi_output,
     .read_mosi = telink_epd_read_mosi,
