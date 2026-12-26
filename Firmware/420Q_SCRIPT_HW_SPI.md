@@ -1,5 +1,12 @@
 # 420Q factory-style scripted power-up and hardware SPI probe
 
+**Historical probe (superseded for power/reset timing diagnostics):** This 54-byte
+script omitted the factory's initial and final 20 ms RESET-HIGH intervals.
+Its old firmware also used an incorrect 24,000 ticks/ms assumption for the
+fixed 16 MHz TLSR8258 system timer. See
+[`420Q_IO_TRACE_AND_TIMING.md`](420Q_IO_TRACE_AND_TIMING.md) and use the
+new script-controlled GPIO trace before interpreting BUSY behavior.
+
 This is **a ready-to-upload, 54-byte EPD diagnostic script**, not a full
 waveform-backed refresh. It reproduces the *known* factory power/reset/READY
 portion on-device, then performs the temperature-register SPI exchange.
