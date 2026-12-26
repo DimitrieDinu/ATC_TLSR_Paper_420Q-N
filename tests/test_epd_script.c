@@ -25,7 +25,9 @@ static uint8_t m_hw_last_dc, m_hw_last_cmd, m_hw_last_split;
 static uint32_t m_pb5_low_calls, m_pb5_float_calls, m_rel_seq, m_pb5_float_seq, m_seq;
 static uint8_t m_factory_spi_active;
 static uint32_t m_factory_spi_init_calls, m_factory_spi_release_calls;
-static uint32_t m_factory_spi_init_seq, m_last_reset_low_seq;
+static uint32_t m_factory_spi_init_seq, m_factory_spi_release_seq, m_last_reset_low_seq;
+static uint32_t m_reg_read_calls;
+static uint8_t m_reg_last_mask;
 static uint8_t m_pb5_low;
 static uint32_t m_cs_low_edges, m_cs_high_edges;
 static uint32_t m_dc_clk_high_errs;
@@ -46,7 +48,9 @@ static void reset_mock(void)
     m_pb5_low_calls = m_pb5_float_calls = m_rel_seq = m_pb5_float_seq = m_seq = 0U;
     m_factory_spi_active = 0U;
     m_factory_spi_init_calls = m_factory_spi_release_calls = 0U;
-    m_factory_spi_init_seq = m_last_reset_low_seq = 0U;
+    m_factory_spi_init_seq = m_factory_spi_release_seq = m_last_reset_low_seq = 0U;
+    m_reg_read_calls = 0U;
+    m_reg_last_mask = 0U;
     m_pb5_low = 0U;
     m_cs_low_edges = 0U; m_cs_high_edges = 0U;
     m_dc_clk_high_errs = 0U;
@@ -116,7 +120,63 @@ static void h_factory_release(void)
 {
     m_factory_spi_active = 0U;
     m_factory_spi_release_calls++;
+    m_factory_spi_release_seq = ++m_seq;
     m_phys_calls++;
+}
+static void h_read_panel_regs(uint8_t pin_mask, epd_panel_reg_snapshot_t *out)
+{
+    uint8_t pm = (uint8_t)(pin_mask & EPD_REG_PIN_MASK_ALL);
+    uint8_t in_m, out_m, oen_m, ie_m, func_m;
+    uint16_t mux_p = 0U, pull_p = 0U;
+    m_phys_calls++;
+    m_reg_read_calls++;
+    m_reg_last_mask = pm;
+
+    /* Simulate TLSR8258 hardware behavior faithfully:
+     * - When factory SPI is active, PD2 (bit 3, CS) has IE=0 so IN reads 0
+     *   even though OUT=1 and OEN=0 (output enabled, driven HIGH).
+     * - PB6 (bit 5) and PD7 (bit 6) are AS_SPI (func=0), PB7 (bit 4) is AS_GPIO (func=1).
+     * - PD4 (bit 1) has 10k pull-up (3) when factory SPI is active.
+     * - PA1 (bit 0) is always input-only (OEN=1, IE=1, AS_GPIO, FLOAT). */
+    out_m = (uint8_t)((m_rst ? 0x02U : 0U) |
+                      (m_cs ? 0x08U : 0U) |
+                      (m_dc ? 0x10U : 0U) |
+                      (m_mosi ? 0x20U : 0U) |
+                      (m_clk ? 0x40U : 0U));
+    /* Raw Telink OEN: 0=output enabled, 1=output disabled */
+    oen_m = (uint8_t)(0x01U | (m_pb5_low ? 0U : 0x04U));
+    /* Raw Telink IE: 1=input enabled; PD2 IE=0 under factory SPI */
+    ie_m = (uint8_t)(m_factory_spi_active ? (0x7FU & ~0x08U) : 0x7FU);
+    /* Raw reg_gpio_func: 1=AS_GPIO, 0=alt function (PB6/PD7 AS_SPI in factory SPI) */
+    func_m = (uint8_t)(m_factory_spi_active ? (0x7FU & ~(0x20U | 0x40U)) : 0x7FU);
+    /* Sampled IN depends on IE; PB5 floats HIGH when not driven LOW in mock */
+    in_m = (uint8_t)(((m_busy ? 0x01U : 0U) |
+                      (m_rst ? 0x02U : 0U) |
+                      (m_pb5_low ? 0U : 0x04U) |
+                      (m_cs ? 0x08U : 0U) |
+                      (m_dc ? 0x10U : 0U) |
+                      (m_mosi ? 0x20U : 0U) |
+                      (m_clk ? 0x40U : 0U)) & ie_m);
+    if (m_factory_spi_active) {
+        /* PB6 mux=01 (SPI_DI) at bits [11:10]; PD7 mux=00 (SPI_CK) at [13:12] */
+        if (pm & 0x20U) mux_p |= (uint16_t)(1U << 10);
+        /* PD4 pull=3 (10k pull-up) at bits [3:2] */
+        if (pm & 0x02U) pull_p |= (uint16_t)(3U << 2);
+    }
+
+    out->pin_mask = pm;
+    out->in_mask = (uint8_t)(in_m & pm);
+    out->out_mask = (uint8_t)(out_m & pm);
+    out->oen_mask = (uint8_t)(oen_m & pm);
+    out->ie_mask = (uint8_t)(ie_m & pm);
+    out->func_mask = (uint8_t)(func_m & pm);
+    out->mux_packed = mux_p;
+    out->pull_packed = pull_p;
+    out->spi_mux = m_factory_spi_active ? 0x3FU : 0x00U;
+    out->flags = (uint8_t)(EPD_REG_VALID_IN | EPD_REG_VALID_OUT |
+                           EPD_REG_VALID_OEN | EPD_REG_VALID_IE |
+                           EPD_REG_VALID_FUNC_MUX | EPD_REG_VALID_PULL |
+                           EPD_REG_VALID_SPI_MUX);
 }
 static uint8_t h_busy(void)   { m_phys_calls++; return m_busy; }
 static uint8_t h_panel_mask(void)
@@ -194,6 +254,7 @@ static const epd_diag_hal_t mock_hal = {
     .read_panel_pin_mask = h_panel_mask,
     .factory_spi_init = h_factory_init,
     .factory_spi_release = h_factory_release,
+    .read_panel_pin_regs = h_read_panel_regs,
 };
 
 static uint8_t upload_script(
@@ -976,11 +1037,258 @@ static void test_factory_spi_pre_reset_and_abort_cleanup(void)
     epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
     assert(sctx.state == EPD_SCR_STATE_ERROR && sctx.last_err == EPD_SCR_ERR_BUSY_TIMEOUT);
     assert(m_factory_spi_active == 0U && m_factory_spi_release_calls == 1U);
+    assert(m_factory_spi_release_seq > 0U && m_factory_spi_release_seq < m_rel_seq);
     assert(m_pb5_float_calls == 1U && !m_pb5_low);
+}
+
+static void test_reg_trace_encoding_polarity_and_cs_ie_disabled(void)
+{
+    epd_script_ctx_t sctx;
+    epd_diag_ctx_t dctx;
+    epd_diag_hal_t timer16 = mock_hal;
+    uint8_t resp[20];
+    uint8_t ext_req[] = {EPD_SCR_CMD_EXT_CAPS};
+    uint8_t val[] = {EPD_SCR_CMD_VALIDATE, 0U};
+    uint8_t arm[] = {EPD_SCR_CMD_RUN, 0U, EPD_SCR_MODE_ARM_PHYSICAL};
+    uint8_t phys[] = {EPD_SCR_CMD_RUN, 0U, EPD_SCR_MODE_PHYSICAL};
+    uint8_t rd[] = {EPD_SCR_CMD_READ_REG_TRACE, 0U, 0U};
+    const uint8_t code[] = {
+        EPD_SCR_OP_SAMPLE_GPIO_REGS, 2, 0x00, 0x7F, /* before PB5 */
+        EPD_SCR_OP_SET_PB5, 1, 1,
+        EPD_SCR_OP_SAMPLE_GPIO_REGS, 2, 0x01, 0x7F, /* after PB5 LOW */
+        EPD_SCR_OP_DELAY_MS, 2, 10, 0,
+        EPD_SCR_OP_FACTORY_SPI_SETUP, 1, 1,
+        EPD_SCR_OP_FACTORY_SPI_SETUP, 1, 1,         /* repeated init is harmless */
+        EPD_SCR_OP_SAMPLE_GPIO_REGS, 2, 0x02, 0x7F, /* after factory SPI */
+        EPD_SCR_OP_SET_RESET, 1, 0,
+        EPD_SCR_OP_SAMPLE_GPIO_REGS, 2, 0x03, 0x0F, /* partial pin mask */
+        EPD_SCR_OP_SET_RESET, 1, 1,
+        EPD_SCR_OP_WAIT_BUSY, 3, 1, 20, 0,
+        EPD_SCR_OP_END, 0
+    };
+    uint8_t sid;
+    timer16.ticks_per_ms = 16000U;
+    epd_script_ctx_init(&sctx);
+    epd_diag_ctx_init(&dctx);
+    reset_mock();
+
+    /* 4C extended capabilities must advertise both factory SPI (0x01) and reg trace (0x02). */
+    assert(epd_script_is_command(EPD_SCR_CMD_READ_REG_TRACE) == 1U);
+    assert(epd_script_handle_command_with_hal(ext_req, 1, resp, sizeof(resp), &sctx, &dctx, &timer16) == 3);
+    assert(resp[0] == EPD_SCR_RSP_EXT_CAPS && resp[1] == 1U && resp[2] == 0x03U);
+
+    /* Test 32-bit tick wraparound: start near 0xFFFFFFFF */
+    m_tick = 0xFFFFF000U;
+    sid = upload_script(&sctx, &dctx, code, sizeof(code), 1U);
+    val[1] = arm[1] = phys[1] = rd[1] = sid;
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &timer16) == 7);
+    assert(epd_script_handle_command_with_hal(arm, 3, resp, sizeof(resp), &sctx, &dctx, &timer16) == 5);
+    assert(epd_script_handle_command_with_hal(phys, 3, resp, sizeof(resp), &sctx, &dctx, &timer16) == 5);
+
+    epd_script_process_with_hal(&sctx, &dctx, &timer16);
+    assert(sctx.state == EPD_SCR_STATE_WAITING);
+    assert(sctx.reg_trace_count == 2U);
+
+    /* Advance 10 ms at 16 MHz -> wraps cleanly past 0x00000000 */
+    m_tick += 10U * 16000U;
+    epd_script_process_with_hal(&sctx, &dctx, &timer16);
+    assert(sctx.state == EPD_SCR_STATE_WAITING);
+    assert(m_factory_spi_init_calls == 1U); /* repeated 0C 01 01 was idempotent */
+    /* 4 explicit + 1 auto BUSY_ENTER (0xFE) = 5 */
+    assert(sctx.reg_trace_count == 5U);
+
+    /* Expire 20 ms BUSY timeout -> auto BUSY_TMO (0xFF), total = 6 */
+    m_tick += 20U * 16000U;
+    epd_script_process_with_hal(&sctx, &dctx, &timer16);
+    assert(sctx.state == EPD_SCR_STATE_ERROR && sctx.last_err == EPD_SCR_ERR_BUSY_TIMEOUT);
+    assert(sctx.reg_trace_count == 6U);
+    /* Verify SPI disabled BEFORE pins released and PB5 floated */
+    assert(m_factory_spi_release_calls == 1U && m_factory_spi_release_seq < m_rel_seq);
+    assert(m_pb5_float_calls == 1U && !m_pb5_low);
+
+    /* Snapshot 0 (tag 00, before PB5): PB5 OEN=1 (disabled), PA1 OEN=1, IE=1 */
+    rd[2] = 0U;
+    assert(epd_script_handle_command_with_hal(rd, 3, resp, sizeof(resp), &sctx, &dctx, &timer16) == 20);
+    assert(resp[0] == EPD_SCR_RSP_READ_REG_TRACE && resp[1] == 0x41U); /* ver=1, has_entry=1, ovf=0 */
+    assert(resp[2] == sid && resp[3] == 6U && resp[4] == 0U && resp[5] == 0x00U);
+    assert(resp[6] == 0U && resp[7] == 0U);   /* elapsed 0 ms */
+    assert((resp[11] & 0x01U) != 0U);         /* PA1 raw OEN=1 (input-only) */
+    assert((resp[11] & 0x04U) != 0U);         /* PB5 raw OEN=1 (floating before PB5 LOW) */
+    assert((resp[12] & 0x01U) != 0U);         /* PA1 IE=1 */
+    assert((resp[19] & EPD_REG_VALID_SIMULATED) == 0U);
+
+    /* Snapshot 1 (tag 01, after PB5 LOW): PB5 OEN=0 (output enabled), OUT=0 */
+    rd[2] = 1U;
+    assert(epd_script_handle_command_with_hal(rd, 3, resp, sizeof(resp), &sctx, &dctx, &timer16) == 20);
+    assert(resp[5] == 0x01U);
+    assert((resp[11] & 0x04U) == 0U);         /* PB5 raw OEN=0 (output enabled) */
+    assert((resp[10] & 0x04U) == 0U);         /* PB5 OUT=0 (driven LOW) */
+
+    /* Snapshot 2 (tag 02, after factory SPI, 10 ms wraparound):
+     * CRITICAL: PD2 (CS, bit 3) has IE=0 and IN=0, yet OUT=1, OEN=0, FUNC=1 (AS_GPIO)! */
+    rd[2] = 2U;
+    assert(epd_script_handle_command_with_hal(rd, 3, resp, sizeof(resp), &sctx, &dctx, &timer16) == 20);
+    assert(resp[5] == 0x02U);
+    assert(resp[6] == 10U && resp[7] == 0U);  /* 10 ms across 32-bit wraparound */
+    assert((resp[9] & 0x08U) == 0U);          /* PD2 IN=0 (because IE=0) */
+    assert((resp[10] & 0x08U) != 0U);         /* PD2 OUT=1 (CS driven HIGH!) */
+    assert((resp[11] & 0x08U) == 0U);         /* PD2 OEN=0 (output enabled) */
+    assert((resp[12] & 0x08U) == 0U);         /* PD2 IE=0 (input buffer disabled) */
+    assert((resp[13] & 0x08U) != 0U);         /* PD2 FUNC=1 (AS_GPIO) */
+    assert((resp[13] & 0x10U) != 0U);         /* PB7 FUNC=1 (D/C reclaimed as AS_GPIO) */
+    assert((resp[13] & 0x20U) == 0U);         /* PB6 FUNC=0 (AS_SPI) */
+    assert((resp[13] & 0x40U) == 0U);         /* PD7 FUNC=0 (AS_SPI) */
+    assert((((uint16_t)resp[14] | ((uint16_t)resp[15] << 8)) >> 10 & 3U) == 1U); /* PB6 mux=SPI */
+    assert((((uint16_t)resp[16] | ((uint16_t)resp[17] << 8)) >> 2 & 3U) == 3U);  /* PD4 pull=10k */
+    assert(resp[18] == 0x3FU);                /* SPI_MUX enabled + share mode + B6/D7 routing */
+
+    /* Snapshot 3 (tag 03, partial pin_mask=0x0F, RESET LOW): upper bits masked off */
+    rd[2] = 3U;
+    assert(epd_script_handle_command_with_hal(rd, 3, resp, sizeof(resp), &sctx, &dctx, &timer16) == 20);
+    assert(resp[5] == 0x03U && resp[8] == 0x0FU);
+    assert((resp[10] & 0x02U) == 0U);         /* PD4 OUT=0 (RESET LOW) */
+    assert((resp[10] & 0x70U) == 0U);         /* unselected pins 4..6 zeroed */
+
+    /* Snapshot 5 (auto tag 0xFF, BUSY timeout at 30 ms) retained after timeout */
+    rd[2] = 5U;
+    assert(epd_script_handle_command_with_hal(rd, 3, resp, sizeof(resp), &sctx, &dctx, &timer16) == 20);
+    assert(resp[5] == 0xFFU && resp[6] == 30U && resp[7] == 0U);
+
+    /* Index == TOTAL returns 5-byte header with has_entry=0; Index > TOTAL -> BAD_OFFSET */
+    rd[2] = 6U;
+    assert(epd_script_handle_command_with_hal(rd, 3, resp, sizeof(resp), &sctx, &dctx, &timer16) == 5);
+    assert(resp[0] == EPD_SCR_RSP_READ_REG_TRACE && resp[1] == 0x01U && resp[3] == 6U);
+    rd[2] = 7U;
+    assert(epd_script_handle_command_with_hal(rd, 3, resp, sizeof(resp), &sctx, &dctx, &timer16) == 2);
+    assert(resp[0] == EPD_DIAG_RSP_ERROR && resp[1] == EPD_SCR_ERR_BAD_OFFSET);
+}
+
+static void test_reg_trace_validation_dry_run_overflow_and_disconnect(void)
+{
+    epd_script_ctx_t sctx;
+    epd_diag_ctx_t dctx;
+    epd_diag_hal_t no_reg = mock_hal;
+    uint8_t resp[20], sid;
+    uint8_t val[] = {EPD_SCR_CMD_VALIDATE, 0U};
+    uint8_t dry[] = {EPD_SCR_CMD_RUN, 0U, EPD_SCR_MODE_DRY_RUN};
+    uint8_t arm[] = {EPD_SCR_CMD_RUN, 0U, EPD_SCR_MODE_ARM_PHYSICAL};
+    uint8_t phys[] = {EPD_SCR_CMD_RUN, 0U, EPD_SCR_MODE_PHYSICAL};
+    uint8_t rd[] = {EPD_SCR_CMD_READ_REG_TRACE, 0U, 0U};
+
+    /* 1. Invalid pin masks and tags rejected */
+    const uint8_t bad_zero[] = {EPD_SCR_OP_SAMPLE_GPIO_REGS, 2, 0x00, 0x00, EPD_SCR_OP_END, 0};
+    const uint8_t bad_bit7[] = {EPD_SCR_OP_SAMPLE_GPIO_REGS, 2, 0x00, 0x80, EPD_SCR_OP_END, 0};
+    const uint8_t bad_tag[]  = {EPD_SCR_OP_SAMPLE_GPIO_REGS, 2, 0xFC, 0x01, EPD_SCR_OP_END, 0};
+    const uint8_t bad_len[]  = {EPD_SCR_OP_SAMPLE_GPIO_REGS, 1, 0x00, EPD_SCR_OP_END, 0};
+    const uint8_t bad_cs[]   = {EPD_SCR_OP_CS_BEGIN, 0, EPD_SCR_OP_SAMPLE_GPIO_REGS, 2, 0x01, 0x01, EPD_SCR_OP_CS_END, 0, EPD_SCR_OP_END, 0};
+
+    epd_script_ctx_init(&sctx);
+    epd_diag_ctx_init(&dctx);
+    reset_mock();
+
+    sid = upload_script(&sctx, &dctx, bad_zero, sizeof(bad_zero), 0U);
+    val[1] = sid;
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 6);
+    assert(resp[5] == EPD_DIAG_ERR_INVALID_PARAM);
+
+    sid = upload_script(&sctx, &dctx, bad_bit7, sizeof(bad_bit7), 0U);
+    val[1] = sid;
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 6);
+    assert(resp[5] == EPD_DIAG_ERR_INVALID_PARAM);
+
+    sid = upload_script(&sctx, &dctx, bad_tag, sizeof(bad_tag), 0U);
+    val[1] = sid;
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 6);
+    assert(resp[5] == EPD_DIAG_ERR_INVALID_PARAM);
+
+    sid = upload_script(&sctx, &dctx, bad_len, sizeof(bad_len), 0U);
+    val[1] = sid;
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 6);
+    assert(resp[5] == EPD_SCR_ERR_BAD_LENGTH);
+
+    sid = upload_script(&sctx, &dctx, bad_cs, sizeof(bad_cs), 0U);
+    val[1] = sid;
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 6);
+    assert(resp[5] == EPD_SCR_ERR_CS_FORBIDDEN);
+
+    /* 2. Overflow: 18 samples into cap-16 buffer sets overflow bit 0x80 */
+    uint8_t ovf_code[18 * 4 + 2];
+    uint8_t i;
+    for (i = 0U; i < 18U; ++i) {
+        ovf_code[i * 4U + 0U] = EPD_SCR_OP_SAMPLE_GPIO_REGS;
+        ovf_code[i * 4U + 1U] = 2U;
+        ovf_code[i * 4U + 2U] = i;
+        ovf_code[i * 4U + 3U] = 0x7FU;
+    }
+    ovf_code[18 * 4] = EPD_SCR_OP_END;
+    ovf_code[18 * 4 + 1] = 0U;
+
+    /* Dry-run must NEVER invoke physical callbacks and must mark SIMULATED */
+    sid = upload_script(&sctx, &dctx, ovf_code, sizeof(ovf_code), 1U);
+    val[1] = dry[1] = arm[1] = phys[1] = rd[1] = sid;
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 7);
+    assert(epd_script_handle_command_with_hal(dry, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
+    assert(sctx.state == EPD_SCR_STATE_COMPLETED);
+    assert(m_phys_calls == 0U && m_reg_read_calls == 0U);
+    assert(sctx.reg_trace_count == EPD_SCR_REG_TRACE_CAP && sctx.reg_trace_overflow == 1U);
+    rd[2] = 0U;
+    assert(epd_script_handle_command_with_hal(rd, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 20);
+    assert((resp[1] & 0x80U) != 0U); /* overflow bit */
+    assert((resp[19] & EPD_REG_VALID_SIMULATED) != 0U);
+
+    /* Missing HAL callback rejects physical run before any GPIO acquisition */
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 7);
+    assert(epd_script_handle_command_with_hal(arm, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    no_reg.read_panel_pin_regs = 0;
+    assert(epd_script_handle_command_with_hal(phys, 3, resp, sizeof(resp), &sctx, &dctx, &no_reg) == 2);
+    assert(resp[1] == EPD_DIAG_ERR_FORBIDDEN && m_phys_calls == 0U);
+
+    /* 3. Cleanup on explicit ABORT (46) and on BLE disconnect during persistent HW SPI */
+    const uint8_t wait_code[] = {
+        EPD_SCR_OP_SET_PB5, 1, 1,
+        EPD_SCR_OP_FACTORY_SPI_SETUP, 1, 1,
+        EPD_SCR_OP_SAMPLE_GPIO_REGS, 2, 0x02, 0x7F,
+        EPD_SCR_OP_WAIT_BUSY, 3, 1, 50, 0,
+        EPD_SCR_OP_END, 0
+    };
+    reset_mock();
+    sid = upload_script(&sctx, &dctx, wait_code, sizeof(wait_code), 1U);
+    val[1] = arm[1] = phys[1] = rd[1] = sid;
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 7);
+    assert(epd_script_handle_command_with_hal(arm, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    assert(epd_script_handle_command_with_hal(phys, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
+    assert(sctx.state == EPD_SCR_STATE_WAITING && m_factory_spi_active == 1U);
+    {
+        uint8_t abort_req[] = {EPD_SCR_CMD_ABORT, sid};
+        assert(epd_script_handle_command_with_hal(abort_req, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 4);
+        assert(resp[0] == EPD_SCR_RSP_ABORT && resp[2] == EPD_SCR_STATE_ABORTED);
+    }
+    assert(m_factory_spi_active == 0U && m_factory_spi_release_calls == 1U);
+    assert(m_factory_spi_release_seq < m_rel_seq && m_pb5_float_calls == 1U && !m_pb5_low);
+    /* Snapshots survive abort */
+    rd[2] = 0U;
+    assert(epd_script_handle_command_with_hal(rd, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 20);
+    assert(resp[5] == 0x02U);
+
+    /* Disconnect cleanup */
+    reset_mock();
+    assert(epd_script_handle_command_with_hal(val, 2, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 7);
+    assert(epd_script_handle_command_with_hal(arm, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    assert(epd_script_handle_command_with_hal(phys, 3, resp, sizeof(resp), &sctx, &dctx, &mock_hal) == 5);
+    epd_script_process_with_hal(&sctx, &dctx, &mock_hal);
+    assert(sctx.state == EPD_SCR_STATE_WAITING && m_factory_spi_active == 1U);
+    epd_script_on_disconnect_with_hal(&sctx, &dctx, &mock_hal);
+    assert(sctx.state == EPD_SCR_STATE_ABORTED);
+    assert(m_factory_spi_active == 0U && m_factory_spi_release_calls == 1U);
+    assert(m_factory_spi_release_seq < m_rel_seq && m_pb5_float_calls == 1U && !m_pb5_low);
 }
 
 int main(void)
 {
+    test_reg_trace_encoding_polarity_and_cs_ie_disabled();
+    test_reg_trace_validation_dry_run_overflow_and_disconnect();
     test_factory_spi_pre_reset_and_abort_cleanup();
     test_script_io_trace_dry_run_and_validation();
     test_script_io_trace_and_fixed_tick_timeout();

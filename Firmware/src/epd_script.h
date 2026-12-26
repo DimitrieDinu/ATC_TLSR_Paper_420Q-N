@@ -15,6 +15,8 @@
 #define EPD_SCR_GLOBAL_TIMEOUT_MS     45000U
 #define EPD_SCR_ARM_TIMEOUT_MS        10000U
 #define EPD_SCR_IO_TRACE_CAP          16U
+#define EPD_SCR_REG_TRACE_CAP         16U
+#define EPD_SCR_REG_TRACE_VERSION     0x01U
 
 /* Capability flags (C0 byte 11) */
 #define EPD_SCR_CAP_DRY_RUN           0x01U
@@ -46,6 +48,7 @@
 #define EPD_SCR_OP_SET_SPI_BACKEND    0x0AU  /* 0=SW (default), 1=HW shared PB6 */
 #define EPD_SCR_OP_SAMPLE_IO          0x0BU  /* one-byte user tag, 00..FB */
 #define EPD_SCR_OP_FACTORY_SPI_SETUP  0x0CU  /* 01=init before RESET, 00=stop */
+#define EPD_SCR_OP_SAMPLE_GPIO_REGS   0x0DU  /* TAG(00..FB), PIN_MASK(01..7F) */
 #define EPD_SCR_SPI_SOFTWARE          0U
 #define EPD_SCR_SPI_HARDWARE          1U
 #define EPD_SCR_OP_END                0xFFU
@@ -64,6 +67,7 @@
 #define EPD_SCR_CMD_READ_IO_TRACE     0x4AU
 #define EPD_SCR_CMD_CLOCK_STATUS      0x4BU
 #define EPD_SCR_CMD_EXT_CAPS          0x4CU  /* feature bits beyond C0's full byte */
+#define EPD_SCR_CMD_READ_REG_TRACE    0x4DU  /* SID, INDEX -> CD versioned reg sample */
 
 #define EPD_SCR_RSP_CAPS              0xC0U
 #define EPD_SCR_RSP_BEGIN             0xC1U
@@ -78,7 +82,9 @@
 #define EPD_SCR_RSP_READ_IO_TRACE     0xCAU
 #define EPD_SCR_RSP_CLOCK_STATUS      0xCBU
 #define EPD_SCR_RSP_EXT_CAPS          0xCCU
+#define EPD_SCR_RSP_READ_REG_TRACE    0xCDU
 #define EPD_SCR_EXT_CAP_FACTORY_SPI   0x01U
+#define EPD_SCR_EXT_CAP_REG_TRACE     0x02U
 
 /* Run / action sub-modes for opcode 0x44 */
 #define EPD_SCR_MODE_DRY_RUN          0x00U
@@ -118,6 +124,12 @@ typedef struct {
     uint8_t tag;
     uint8_t levels; /* bit7: dry-run marker; bits 0..6 per HAL read_panel_pin_mask */
 } epd_scr_io_sample_t;
+
+typedef struct {
+    uint16_t elapsed_ms;
+    uint8_t tag;
+    epd_panel_reg_snapshot_t reg;
+} epd_scr_reg_sample_t;
 
 typedef struct {
     uint8_t state;
@@ -162,8 +174,12 @@ typedef struct {
     uint32_t wait_timeout_ticks;
     uint8_t io_trace_count;
     uint8_t io_trace_overflow;
+    uint8_t reg_trace_count;
+    uint8_t reg_trace_overflow;
+    uint8_t factory_spi_active;
     uint8_t run_has_started;
     epd_scr_io_sample_t io_trace[EPD_SCR_IO_TRACE_CAP];
+    epd_scr_reg_sample_t reg_trace[EPD_SCR_REG_TRACE_CAP];
 
     /* Isolated dry-run counters */
     uint8_t dry_cs;

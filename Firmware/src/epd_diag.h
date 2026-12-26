@@ -200,6 +200,38 @@ typedef struct {
     uint8_t pb5_state;
 } epd_diag_ctx_t;
 
+/* Read-only MCU GPIO register snapshot for the 7 approved 420Q EPD signals.
+ * Pin index / bitmask order:
+ *   bit 0: PA1 (BUSY)   bit 1: PD4 (RESET)  bit 2: PB5 (POWER)
+ *   bit 3: PD2 (CS)     bit 4: PB7 (D/C)    bit 5: PB6 (SDA)
+ *   bit 6: PD7 (SCK)    bit 7: reserved (must be 0; PA7/SWire never accessed)
+ * All values are MCU register observations, NOT physical PCB voltages. */
+#define EPD_REG_PIN_COUNT       7U
+#define EPD_REG_PIN_MASK_ALL    0x7FU
+
+#define EPD_REG_VALID_IN        0x01U
+#define EPD_REG_VALID_OUT       0x02U
+#define EPD_REG_VALID_OEN       0x04U
+#define EPD_REG_VALID_IE        0x08U
+#define EPD_REG_VALID_FUNC_MUX  0x10U
+#define EPD_REG_VALID_PULL      0x20U
+#define EPD_REG_VALID_SPI_MUX   0x40U
+#define EPD_REG_VALID_SIMULATED 0x80U
+
+typedef struct {
+    uint8_t pin_mask;
+    uint8_t in_mask;      /* Raw reg_gpio_in bit per pin */
+    uint8_t out_mask;     /* Raw reg_gpio_out latch bit per pin */
+    uint8_t oen_mask;     /* Raw reg_gpio_oen bit: 0=output enabled, 1=disabled */
+    uint8_t ie_mask;      /* Raw IE bit: 1=input enabled (analog 0xBD for PB5..7) */
+    uint8_t func_mask;    /* Raw reg_gpio_func bit: 1=AS_GPIO, 0=alt function */
+    uint16_t mux_packed;  /* 2 bits/pin (bits 2*i+1:2*i) from 0x5A8..0x5AF */
+    uint16_t pull_packed; /* 2 bits/pin (bits 2*i+1:2*i) from analog 0x0E..0x15 */
+    uint8_t spi_mux;      /* bit0:0x0A[7], 1:0x09[5], 2:0x5B6[6], 3:0x5B6[7],
+                           * bit4:0x5B7[2], 5:0x5B7[3], 6:0x5B7[6], 7:0x5B7[7] */
+    uint8_t flags;        /* EPD_REG_VALID_* bits */
+} epd_panel_reg_snapshot_t;
+
 /* Hardware abstraction for software SPI + control lines (enables host tests). */
 typedef struct {
     void (*acquire_pins_safe)(void);
@@ -230,6 +262,8 @@ typedef struct {
     /* Explicit factory mode-1 hardware setup before RESET; script-controlled. */
     void (*factory_spi_init)(void);
     void (*factory_spi_release)(void);
+    /* Read-only register-level telemetry for approved EPD signals; never writes. */
+    void (*read_panel_pin_regs)(uint8_t pin_mask, epd_panel_reg_snapshot_t *out);
 } epd_diag_hal_t;
 
 /* Returns 1 if opcode is in 0x20..0x28 or 0x30..0x36. */

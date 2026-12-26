@@ -1284,6 +1284,111 @@ static uint8_t telink_epd_read_panel_pin_mask(void)
                      (gpio_read(Q420_EPD_CLK)   ? 0x40U : 0U));
 }
 
+static uint8_t telink_pin_pair_shift(GPIO_PinTypeDef pin)
+{
+    if (pin & 0x11U) return 0U;
+    if (pin & 0x22U) return 2U;
+    if (pin & 0x44U) return 4U;
+    return 6U;
+}
+
+static void telink_epd_read_panel_pin_regs(
+    uint8_t pin_mask,
+    epd_panel_reg_snapshot_t *out)
+{
+    static const GPIO_PinTypeDef pins[EPD_REG_PIN_COUNT] = {
+        Q420_EPD_BUSY,    /* 0: PA1 */
+        Q420_EPD_RESET,   /* 1: PD4 */
+        Q420_EPD_PWR_PB5, /* 2: PB5 */
+        Q420_EPD_CS,      /* 3: PD2 */
+        Q420_EPD_DC,      /* 4: PB7 */
+        Q420_EPD_MOSI,    /* 5: PB6 */
+        Q420_EPD_CLK,     /* 6: PD7 */
+    };
+    uint8_t i;
+    uint8_t pb_ie = 0U;
+    uint8_t pb_ie_loaded = 0U;
+    uint8_t spi_sp, spi_ctrl, out_en, spi_en;
+
+    if (out == 0) {
+        return;
+    }
+    pin_mask &= EPD_REG_PIN_MASK_ALL;
+    out->pin_mask = pin_mask;
+    out->in_mask = 0U;
+    out->out_mask = 0U;
+    out->oen_mask = 0U;
+    out->ie_mask = 0U;
+    out->func_mask = 0U;
+    out->mux_packed = 0U;
+    out->pull_packed = 0U;
+    out->spi_mux = 0U;
+    out->flags = 0U;
+
+    /* Read-only register observations for selected approved pins. PA7 untouched. */
+    for (i = 0U; i < EPD_REG_PIN_COUNT; ++i) {
+        uint8_t pbit = (uint8_t)(1U << i);
+        GPIO_PinTypeDef pin;
+        uint8_t bit;
+        uint16_t grp;
+        uint8_t shift;
+        uint16_t mux_addr;
+        uint8_t pull_addr;
+        uint8_t mux_val, pull_val;
+
+        if ((pin_mask & pbit) == 0U) {
+            continue;
+        }
+        pin = pins[i];
+        bit = (uint8_t)(pin & 0xFFU);
+        grp = (uint16_t)(pin & 0xF00U);
+
+        if (reg_gpio_in(pin) & bit)   out->in_mask |= pbit;
+        if (reg_gpio_out(pin) & bit)  out->out_mask |= pbit;
+        if (reg_gpio_oen(pin) & bit)  out->oen_mask |= pbit; /* 0=out en, 1=dis */
+        if (reg_gpio_func(pin) & bit) out->func_mask |= pbit; /* 1=AS_GPIO */
+
+        if (grp == GPIO_GROUPB) {
+            /* TLSR8258 Port B input-enable resides in analog register 0xBD. */
+            if (!pb_ie_loaded) {
+                pb_ie = analog_read(areg_gpio_pb_ie);
+                pb_ie_loaded = 1U;
+            }
+            if (pb_ie & bit) out->ie_mask |= pbit;
+        } else {
+            if (reg_gpio_ie(pin) & bit) out->ie_mask |= pbit;
+        }
+
+        shift = telink_pin_pair_shift(pin);
+        mux_addr = (uint16_t)(0x5A8U + ((pin >> 8) << 1) + ((pin & 0xF0U) ? 1U : 0U));
+        mux_val = (uint8_t)((REG_ADDR8(mux_addr) >> shift) & 0x03U);
+        out->mux_packed |= (uint16_t)((uint16_t)mux_val << (2U * i));
+
+        pull_addr = (uint8_t)(0x0EU + ((pin >> 8) << 1) + ((pin & 0xF0U) ? 1U : 0U));
+        pull_val = (uint8_t)((analog_read(pull_addr) >> shift) & 0x03U);
+        out->pull_packed |= (uint16_t)((uint16_t)pull_val << (2U * i));
+    }
+
+    spi_sp = reg_spi_sp;
+    spi_ctrl = reg_spi_ctrl;
+    out_en = reg_pin_i2c_spi_out_en;
+    spi_en = reg_pin_i2c_spi_en;
+    out->spi_mux = (uint8_t)(
+        ((spi_sp & FLD_SPI_ENABLE)          ? 0x01U : 0U) |
+        ((spi_ctrl & FLD_SPI_SHARE_MODE)    ? 0x02U : 0U) |
+        ((out_en & FLD_PIN_PBGROUP_SPI_EN)  ? 0x04U : 0U) |
+        ((out_en & FLD_PIN_PDGROUP_SPI_EN)  ? 0x08U : 0U) |
+        ((spi_en & FLD_PIN_PB6_SPI_EN)      ? 0x10U : 0U) |
+        ((spi_en & FLD_PIN_PD7_SPI_EN)      ? 0x20U : 0U) |
+        ((spi_en & FLD_PIN_PB6_I2C_EN)      ? 0x40U : 0U) |
+        ((spi_en & FLD_PIN_PD7_I2C_EN)      ? 0x80U : 0U));
+
+    out->flags = (uint8_t)(EPD_REG_VALID_IN | EPD_REG_VALID_OUT |
+                           EPD_REG_VALID_OEN | EPD_REG_VALID_IE |
+                           EPD_REG_VALID_FUNC_MUX | EPD_REG_VALID_PULL |
+                           EPD_REG_VALID_SPI_MUX);
+}
+
 static void telink_epd_factory_spi_init(void)
 {
     /* Matches factory slot 02: SPI mode 0 / divider 2 / shared PB6,
@@ -1324,6 +1429,7 @@ static const epd_diag_hal_t telink_epd_hal = {
     .read_panel_pin_mask = telink_epd_read_panel_pin_mask,
     .factory_spi_init = telink_epd_factory_spi_init,
     .factory_spi_release = epd_panel_hwspi_end_session,
+    .read_panel_pin_regs = telink_epd_read_panel_pin_regs,
 };
 
 void epd_diag_init(void)

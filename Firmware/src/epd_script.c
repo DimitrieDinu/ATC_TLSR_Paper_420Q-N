@@ -53,6 +53,74 @@ static void scr_sample_io(epd_script_ctx_t *ctx, const epd_diag_hal_t *hal, uint
     e->levels = lv;
 }
 
+static void scr_sample_regs(
+    epd_script_ctx_t *ctx,
+    const epd_diag_hal_t *hal,
+    uint8_t tag,
+    uint8_t pin_mask)
+{
+    epd_scr_reg_sample_t *e;
+    pin_mask &= EPD_REG_PIN_MASK_ALL;
+    if (pin_mask == 0U) {
+        return;
+    }
+    if (ctx->reg_trace_count >= EPD_SCR_REG_TRACE_CAP) {
+        ctx->reg_trace_overflow = 1U;
+        return;
+    }
+    if (ctx->run_mode != EPD_SCR_MODE_DRY_RUN && hal->read_panel_pin_regs == 0) {
+        return;
+    }
+    e = &ctx->reg_trace[ctx->reg_trace_count++];
+    e->elapsed_ms = scr_elapsed_ms(ctx->run_start_tick, hal);
+    e->tag = tag;
+    if (ctx->run_mode == EPD_SCR_MODE_DRY_RUN) {
+        /* Dry-run never invokes physical register callbacks. */
+        uint8_t pb5_driven = (ctx->dry_pb5 == EPD_DIAG_PB5_STATE_DRIVEN_LOW) ? 1U : 0U;
+        uint8_t in_m = (uint8_t)(
+            (ctx->dry_busy_sim ? 0x01U : 0U) |
+            (ctx->dry_reset ? 0x02U : 0U) |
+            (pb5_driven ? 0U : 0x04U) |
+            ((!ctx->factory_spi_active && ctx->dry_cs) ? 0x08U : 0U) |
+            (ctx->dry_dc ? 0x10U : 0U) |
+            (ctx->dry_mosi ? 0x20U : 0U) |
+            (ctx->dry_clk ? 0x40U : 0U));
+        uint8_t out_m = (uint8_t)(
+            (ctx->dry_reset ? 0x02U : 0U) |
+            (ctx->dry_cs ? 0x08U : 0U) |
+            (ctx->dry_dc ? 0x10U : 0U) |
+            (ctx->dry_mosi ? 0x20U : 0U) |
+            (ctx->dry_clk ? 0x40U : 0U));
+        /* Raw Telink OEN: 0=output enabled, 1=output disabled */
+        uint8_t oen_m = (uint8_t)(0x01U | (pb5_driven ? 0U : 0x04U));
+        uint8_t ie_m = (uint8_t)(ctx->factory_spi_active ? (0x7FU & ~0x08U) : 0x7FU);
+        uint8_t func_m = (uint8_t)(ctx->factory_spi_active ? (0x7FU & ~(0x20U | 0x40U)) : 0x7FU);
+
+        e->reg.pin_mask = pin_mask;
+        e->reg.in_mask = (uint8_t)(in_m & pin_mask);
+        e->reg.out_mask = (uint8_t)(out_m & pin_mask);
+        e->reg.oen_mask = (uint8_t)(oen_m & pin_mask);
+        e->reg.ie_mask = (uint8_t)(ie_m & pin_mask);
+        e->reg.func_mask = (uint8_t)(func_m & pin_mask);
+        e->reg.mux_packed = 0U;
+        e->reg.pull_packed = 0U;
+        e->reg.spi_mux = ctx->factory_spi_active ? 0x3FU : 0x00U;
+        e->reg.flags = (uint8_t)(EPD_REG_VALID_SIMULATED | EPD_REG_VALID_IN |
+                                 EPD_REG_VALID_OUT | EPD_REG_VALID_OEN |
+                                 EPD_REG_VALID_IE | EPD_REG_VALID_FUNC_MUX |
+                                 EPD_REG_VALID_SPI_MUX);
+    } else {
+        hal->read_panel_pin_regs(pin_mask, &e->reg);
+        e->reg.pin_mask = pin_mask;
+        e->reg.in_mask &= pin_mask;
+        e->reg.out_mask &= pin_mask;
+        e->reg.oen_mask &= pin_mask;
+        e->reg.ie_mask &= pin_mask;
+        e->reg.func_mask &= pin_mask;
+        e->reg.flags &= (uint8_t)(0xFFU ^ EPD_REG_VALID_SIMULATED);
+    }
+}
+
 static uint8_t scr_error(uint8_t *resp, uint8_t max_len, uint8_t code)
 {
     if (resp == 0 || max_len < 2U) {
@@ -143,6 +211,10 @@ static void scr_abort_internal(
     uint8_t err_code)
 {
     if (ctx->run_mode == EPD_SCR_MODE_PHYSICAL && scr_is_running(ctx)) {
+        /* Disable persistent HW SPI before restoring/floating GPIO ownership. */
+        if (ctx->factory_spi_active && hal->factory_spi_release != 0) {
+            hal->factory_spi_release();
+        }
         /* Delegate ALL physical pin and PB5 cleanup to the shared owner. */
         if (diag_ctx != 0) {
             epd_diag_force_release_with_hal(diag_ctx, hal);
@@ -155,6 +227,7 @@ static void scr_abort_internal(
         scr_dry_set_cs(ctx, 1U);
         ctx->dry_clk = 0U;
     }
+    ctx->factory_spi_active = 0U;
     ctx->cs_low = 0U;
     ctx->implicit_cs = 0U;
     ctx->spi_offset = 0U;
@@ -308,6 +381,23 @@ static uint8_t scr_validate_buffer(
             }
             break;
 
+        case EPD_SCR_OP_SAMPLE_GPIO_REGS:
+            if (len != 2U) {
+                *out_err_off = off;
+                return EPD_SCR_ERR_BAD_LENGTH;
+            }
+            if (cs_low) {
+                *out_err_off = off;
+                return EPD_SCR_ERR_CS_FORBIDDEN;
+            }
+            if (payload[0] >= SCR_TAG_BUSY_READY ||
+                payload[1] == 0U ||
+                (payload[1] & (uint8_t)(0xFFU ^ EPD_REG_PIN_MASK_ALL)) != 0U) {
+                *out_err_off = off;
+                return EPD_DIAG_ERR_INVALID_PARAM;
+            }
+            break;
+
         case EPD_SCR_OP_SET_PB5:
             /* Power changes with CS active could interrupt an SPI transaction. */
             if (len != 1U) {
@@ -423,7 +513,7 @@ static uint8_t scr_validate_buffer(
 
 uint8_t epd_script_is_command(uint8_t opcode)
 {
-    return (opcode >= EPD_SCR_CMD_CAPS && opcode <= EPD_SCR_CMD_EXT_CAPS) ? 1U : 0U;
+    return (opcode >= EPD_SCR_CMD_CAPS && opcode <= EPD_SCR_CMD_READ_REG_TRACE) ? 1U : 0U;
 }
 
 void epd_script_ctx_init(epd_script_ctx_t *ctx)
@@ -465,6 +555,9 @@ void epd_script_ctx_init(epd_script_ctx_t *ctx)
     ctx->wait_timeout_ticks = 0U;
     ctx->io_trace_count = 0U;
     ctx->io_trace_overflow = 0U;
+    ctx->reg_trace_count = 0U;
+    ctx->reg_trace_overflow = 0U;
+    ctx->factory_spi_active = 0U;
     ctx->run_has_started = 0U;
     ctx->dry_cs = 1U;
     ctx->dry_dc = 0U;
@@ -548,14 +641,15 @@ uint8_t epd_script_handle_command_with_hal(
     }
 
     case EPD_SCR_CMD_EXT_CAPS: {
-        /* CC version flags: 0x01 = pre-reset factory SPI setup 0x0C. */
+        /* CC version flags: 0x01 = pre-reset factory SPI 0x0C,
+         * 0x02 = register-level GPIO telemetry 0x0D / 0x4D. */
         if (req_len != 1U) {
             return scr_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
         }
         if (resp_max_len < 3U) return 0U;
         resp[0] = EPD_SCR_RSP_EXT_CAPS;
         resp[1] = 1U;
-        resp[2] = EPD_SCR_EXT_CAP_FACTORY_SPI;
+        resp[2] = (uint8_t)(EPD_SCR_EXT_CAP_FACTORY_SPI | EPD_SCR_EXT_CAP_REG_TRACE);
         return 3U;
     }
 
@@ -601,6 +695,9 @@ uint8_t epd_script_handle_command_with_hal(
         ctx->busy_was_simulated = 0U;
         ctx->io_trace_count = 0U;
         ctx->io_trace_overflow = 0U;
+        ctx->reg_trace_count = 0U;
+        ctx->reg_trace_overflow = 0U;
+        ctx->factory_spi_active = 0U;
         ctx->run_has_started = 0U;
         scr_disarm(ctx);
 
@@ -793,6 +890,10 @@ uint8_t epd_script_handle_command_with_hal(
                     hal->read_panel_pin_mask == 0) {
                     return scr_error(resp, resp_max_len, EPD_DIAG_ERR_FORBIDDEN);
                 }
+                if (sop == EPD_SCR_OP_SAMPLE_GPIO_REGS &&
+                    hal->read_panel_pin_regs == 0) {
+                    return scr_error(resp, resp_max_len, EPD_DIAG_ERR_FORBIDDEN);
+                }
                 if (sop == EPD_SCR_OP_SET_PB5) {
                     if ((ctx->buf[inspect_off + 2U] == EPD_DIAG_PB5_OP_DRIVE_LOW &&
                          hal->set_pb5_output_low == 0) ||
@@ -839,6 +940,9 @@ uint8_t epd_script_handle_command_with_hal(
         ctx->spi_offset = 0U;
         ctx->io_trace_count = 0U;
         ctx->io_trace_overflow = 0U;
+        ctx->reg_trace_count = 0U;
+        ctx->reg_trace_overflow = 0U;
+        ctx->factory_spi_active = 0U;
         ctx->run_has_started = 1U;
         ctx->cs_low = 0U;
         ctx->implicit_cs = 0U;
@@ -1012,6 +1116,60 @@ uint8_t epd_script_handle_command_with_hal(
         return (uint8_t)(6U + 4U * n);
     }
 
+    case EPD_SCR_CMD_READ_REG_TRACE: {
+        /* 4D SID INDEX -> CD VER|FLAGS SID TOTAL INDEX [15B reg sample]
+         * VER|FLAGS: bits0..3=version(1), bit6=has_entry, bit7=overflow.
+         * Available during WAITING and after COMPLETED/ERROR/ABORTED. */
+        uint8_t idx;
+        uint8_t ver_flags;
+        if (req_len != 3U) {
+            return scr_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
+        }
+        if (ctx->script_id == 0U || req[1] != ctx->script_id) {
+            return scr_error(resp, resp_max_len, EPD_SCR_ERR_BAD_ID);
+        }
+        idx = req[2];
+        if (idx > ctx->reg_trace_count) {
+            return scr_error(resp, resp_max_len, EPD_SCR_ERR_BAD_OFFSET);
+        }
+        ver_flags = (uint8_t)((EPD_SCR_REG_TRACE_VERSION & 0x0FU) |
+                              (ctx->reg_trace_overflow ? 0x80U : 0U));
+        if (idx == ctx->reg_trace_count) {
+            if (resp_max_len < 5U) return 0U;
+            resp[0] = EPD_SCR_RSP_READ_REG_TRACE;
+            resp[1] = ver_flags;
+            resp[2] = ctx->script_id;
+            resp[3] = ctx->reg_trace_count;
+            resp[4] = idx;
+            return 5U;
+        }
+        if (resp_max_len < 20U) return 0U;
+        {
+            const epd_scr_reg_sample_t *e = &ctx->reg_trace[idx];
+            resp[0] = EPD_SCR_RSP_READ_REG_TRACE;
+            resp[1] = (uint8_t)(ver_flags | 0x40U);
+            resp[2] = ctx->script_id;
+            resp[3] = ctx->reg_trace_count;
+            resp[4] = idx;
+            resp[5] = e->tag;
+            resp[6] = (uint8_t)(e->elapsed_ms & 0xFFU);
+            resp[7] = (uint8_t)(e->elapsed_ms >> 8);
+            resp[8] = e->reg.pin_mask;
+            resp[9] = e->reg.in_mask;
+            resp[10] = e->reg.out_mask;
+            resp[11] = e->reg.oen_mask;
+            resp[12] = e->reg.ie_mask;
+            resp[13] = e->reg.func_mask;
+            resp[14] = (uint8_t)(e->reg.mux_packed & 0xFFU);
+            resp[15] = (uint8_t)(e->reg.mux_packed >> 8);
+            resp[16] = (uint8_t)(e->reg.pull_packed & 0xFFU);
+            resp[17] = (uint8_t)(e->reg.pull_packed >> 8);
+            resp[18] = e->reg.spi_mux;
+            resp[19] = e->reg.flags;
+        }
+        return 20U;
+    }
+
     case EPD_SCR_CMD_CLOCK_STATUS: {
         /* CB SID STATE TICKS/MS(2) RAW_TICK(4) RUN_MS(2) WAIT_MS(2) */
         uint32_t now;
@@ -1084,6 +1242,7 @@ void epd_script_process_with_hal(
         uint32_t limit = (uint32_t)(EPD_SCR_GLOBAL_TIMEOUT_MS * hal->ticks_per_ms);
         if (elapsed >= limit) {
             scr_sample_io(ctx, hal, SCR_TAG_GLOBAL_TMO);
+            scr_sample_regs(ctx, hal, SCR_TAG_GLOBAL_TMO, EPD_REG_PIN_MASK_ALL);
             scr_abort_internal(ctx, diag_ctx, hal, EPD_SCR_STATE_ERROR, EPD_SCR_ERR_GLOBAL_TIMEOUT);
             return;
         }
@@ -1109,6 +1268,7 @@ void epd_script_process_with_hal(
         ctx->last_busy_level = lvl;
         if (lvl == ctx->wait_expected) {
             scr_sample_io(ctx, hal, SCR_TAG_BUSY_READY);
+            scr_sample_regs(ctx, hal, SCR_TAG_BUSY_READY, EPD_REG_PIN_MASK_ALL);
             uint8_t len = ctx->buf[ctx->pc + 1U];
             ctx->wait_kind = SCR_WAIT_NONE;
             ctx->state = EPD_SCR_STATE_RUNNING;
@@ -1117,6 +1277,7 @@ void epd_script_process_with_hal(
         } else if (hal->get_tick != 0 && hal->ticks_per_ms != 0U &&
                    (uint32_t)(hal->get_tick() - ctx->wait_start_tick) >= ctx->wait_timeout_ticks) {
             scr_sample_io(ctx, hal, SCR_TAG_BUSY_TMO);
+            scr_sample_regs(ctx, hal, SCR_TAG_BUSY_TMO, EPD_REG_PIN_MASK_ALL);
             scr_abort_internal(ctx, diag_ctx, hal, EPD_SCR_STATE_ERROR, EPD_SCR_ERR_BUSY_TIMEOUT);
             return;
         } else {
@@ -1161,11 +1322,19 @@ void epd_script_process_with_hal(
             break;
 
         case EPD_SCR_OP_FACTORY_SPI_SETUP:
-            if (!is_dry) {
-                if (payload[0]) {
-                    hal->factory_spi_init();
-                } else {
-                    hal->factory_spi_release();
+            if (payload[0]) {
+                if (!ctx->factory_spi_active) {
+                    if (!is_dry) {
+                        hal->factory_spi_init();
+                    }
+                    ctx->factory_spi_active = 1U;
+                }
+            } else {
+                if (ctx->factory_spi_active) {
+                    if (!is_dry) {
+                        hal->factory_spi_release();
+                    }
+                    ctx->factory_spi_active = 0U;
                 }
             }
             ctx->inst_done++;
@@ -1295,6 +1464,12 @@ void epd_script_process_with_hal(
             ctx->pc = (uint16_t)(ctx->pc + 2U + len);
             break;
 
+        case EPD_SCR_OP_SAMPLE_GPIO_REGS:
+            scr_sample_regs(ctx, hal, payload[0], payload[1]);
+            ctx->inst_done++;
+            ctx->pc = (uint16_t)(ctx->pc + 2U + len);
+            break;
+
         case EPD_SCR_OP_SET_PB5:
             if (is_dry) {
                 ctx->dry_pb5 = payload[0] == EPD_DIAG_PB5_OP_DRIVE_LOW
@@ -1352,10 +1527,12 @@ void epd_script_process_with_hal(
             ctx->last_busy_level = lvl;
             if (lvl == exp) {
                 scr_sample_io(ctx, hal, SCR_TAG_BUSY_READY);
+                scr_sample_regs(ctx, hal, SCR_TAG_BUSY_READY, EPD_REG_PIN_MASK_ALL);
                 ctx->inst_done++;
                 ctx->pc = (uint16_t)(ctx->pc + 2U + len);
             } else {
                 scr_sample_io(ctx, hal, SCR_TAG_BUSY_ENTER);
+                scr_sample_regs(ctx, hal, SCR_TAG_BUSY_ENTER, EPD_REG_PIN_MASK_ALL);
                 ctx->wait_kind = SCR_WAIT_BUSY;
                 ctx->wait_expected = exp;
                 ctx->wait_start_tick = (hal->get_tick != 0) ? hal->get_tick() : 0U;
@@ -1368,6 +1545,10 @@ void epd_script_process_with_hal(
 
         case EPD_SCR_OP_END:
             if (!is_dry) {
+                /* Disable persistent HW SPI before restoring/floating GPIO ownership. */
+                if (ctx->factory_spi_active && hal->factory_spi_release != 0) {
+                    hal->factory_spi_release();
+                }
                 /* Completion must also float PB5 when the script powered the EPD. */
                 if (diag_ctx != 0) {
                     epd_diag_force_release_with_hal(diag_ctx, hal);
@@ -1380,6 +1561,7 @@ void epd_script_process_with_hal(
                 scr_dry_set_cs(ctx, 1U);
                 ctx->dry_clk = 0U;
             }
+            ctx->factory_spi_active = 0U;
             ctx->cs_low = 0U;
             ctx->implicit_cs = 0U;
             ctx->inst_done++;
