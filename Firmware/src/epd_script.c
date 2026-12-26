@@ -1148,6 +1148,18 @@ void epd_script_process_with_hal(
             ctx->pc = (uint16_t)(ctx->pc + 2U);
             break;
 
+        case EPD_SCR_OP_FACTORY_SPI_SETUP:
+            if (!is_dry) {
+                if (payload[0]) {
+                    hal->factory_spi_init();
+                } else {
+                    hal->factory_spi_release();
+                }
+            }
+            ctx->inst_done++;
+            ctx->pc = (uint16_t)(ctx->pc + 2U + len);
+            break;
+
         case EPD_SCR_OP_SET_SPI_BACKEND:
             /* Validation guarantees backend switches only with CS HIGH. */
             ctx->spi_backend = payload[0];
