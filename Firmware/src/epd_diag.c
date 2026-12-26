@@ -1284,6 +1284,22 @@ static uint8_t telink_epd_read_panel_pin_mask(void)
                      (gpio_read(Q420_EPD_CLK)   ? 0x40U : 0U));
 }
 
+static void telink_epd_factory_spi_init(void)
+{
+    /* Matches factory slot 02: SPI mode 0 / divider 2 / shared PB6,
+     * PB7 GPIO D/C, PD4 RESET output with 10k pull-up, PA1 input. */
+    epd_panel_hwspi_init_session();
+    gpio_write(Q420_EPD_RESET, 1U);
+    gpio_set_func(Q420_EPD_RESET, AS_GPIO);
+    gpio_setup_up_down_resistor(Q420_EPD_RESET, PM_PIN_PULLUP_10K);
+    gpio_set_output_en(Q420_EPD_RESET, 1);
+    gpio_set_input_en(Q420_EPD_RESET, 1);
+    gpio_set_output_en(Q420_EPD_BUSY, 0);
+    gpio_set_func(Q420_EPD_BUSY, AS_GPIO);
+    gpio_set_input_en(Q420_EPD_BUSY, 1);
+    gpio_setup_up_down_resistor(Q420_EPD_BUSY, PM_PIN_UP_DOWN_FLOAT);
+}
+
 static const epd_diag_hal_t telink_epd_hal = {
     .acquire_pins_safe = telink_epd_acquire_pins_safe,
     .release_pins_safe = telink_epd_release_pins_safe,
