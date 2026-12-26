@@ -1322,6 +1322,8 @@ static const epd_diag_hal_t telink_epd_hal = {
     .hw_spi_write = epd_panel_hwspi_write_frame,
     .hw_spi_read = epd_panel_hwspi_read_frame,
     .read_panel_pin_mask = telink_epd_read_panel_pin_mask,
+    .factory_spi_init = telink_epd_factory_spi_init,
+    .factory_spi_release = epd_panel_hwspi_end_session,
 };
 
 void epd_diag_init(void)
