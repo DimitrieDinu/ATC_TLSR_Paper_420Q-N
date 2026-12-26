@@ -87,6 +87,20 @@ static uint8_t hw_read_byte(uint8_t *value)
     return status;
 }
 
+void epd_panel_hwspi_init_session(void)
+{
+    if (hw_session_active) return;
+    hw_begin();
+    hw_session_active = 1U;
+}
+
+void epd_panel_hwspi_end_session(void)
+{
+    if (!hw_session_active) return;
+    hw_end();
+    hw_session_active = 0U;
+}
+
 uint8_t epd_panel_hwspi_write_frame(uint8_t dc, const uint8_t *data, uint8_t len)
 {
     uint8_t i, status = 0U;
