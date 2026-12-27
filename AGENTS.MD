@@ -49,3 +49,15 @@ A task is not considered build-verified until the target firmware compiles succe
 - Do not initialize unknown EPD power-control pins.
 - Do not flash hardware automatically.
 - Treat successful compilation and hardware validation as separate milestones.
+
+## Required script-system integration for new panel features
+
+Every future EPD control, GPIO/power, SPI transfer, readback, initialization,
+waveform, or diagnostic feature added to standalone BLE commands MUST also be
+addressable through the uploadable `epd_script` engine (either by an existing
+opcode or a new validated opcode). Preserve the current protocol and default
+behavior of old bytecode; add a capability bit for new scripting functions.
+Document both the standalone command and script encoding, and add host tests
+covering dry-run isolation, physical execution, failures, disconnect cleanup
+and resource ownership. Do not mark a feature finished if only the standalone
+BLE command can invoke it.

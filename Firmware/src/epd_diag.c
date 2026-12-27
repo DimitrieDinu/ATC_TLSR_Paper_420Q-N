@@ -6,11 +6,13 @@
 #include "drivers.h"
 #include "drivers/8258/gpio_8258.h"
 #include "epd_script.h"
+#include "epd_panel_io.h"
 #include "gpio_diag.h"
 
 /*
  * Canonical verified Hanshow 420Q-N EPD GPIO mapping.
- * DO NOT use Telink hardware SPI group B6B7D2D7 (conflicts with PB7 = D/C).
+ * Normal diagnostics use SW SPI. The opt-in HW SPI probe uses group
+ * B6B7D2D7 only transiently, reclaims PB7 as GPIO D/C, and restores SW GPIO.
  * DO NOT touch PA7 (SWire), PB4/PD3 (LEDs), PC5 (unverified enable), or NFC pins.
  */
 #define Q420_EPD_CLK     GPIO_PD7
@@ -346,7 +348,7 @@ static void epd_diag_tx_abort_internal(
 
 uint8_t epd_diag_is_command(uint8_t opcode)
 {
-    if (opcode >= EPD_DIAG_CMD_CAPS && opcode <= EPD_DIAG_CMD_POWER_PB5) {
+    if (opcode >= EPD_DIAG_CMD_CAPS && opcode <= EPD_DIAG_CMD_HARDWARE_SPI) {
         return 1U;
     }
     if (opcode >= EPD_TX_CMD_CAPS && opcode <= EPD_TX_CMD_SET_TIMING) {
@@ -673,6 +675,72 @@ uint8_t epd_diag_handle_command_with_hal(
             resp[4U + i] = rx_buf[i];
         }
         return (uint8_t)(4U + rx_len);
+    }
+
+    case EPD_DIAG_CMD_HARDWARE_SPI: {
+        /* Atomic hardware-SPI probe, without changing the existing SW-SPI engine.
+         * 29 00                  capability query
+         * 29 01 TYPE LEN BYTES...  write frame, one CS pulse
+         * 29 02 CMD LEN SPLIT      read frame; SPLIT=1 is factory framing
+         * Never initiates panel power-up, reset, or a full panel refresh.
+         */
+        uint8_t op;
+        uint8_t status;
+        uint8_t i;
+        if (req_len < 2U) {
+            return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
+        }
+        op = req[1];
+        if (op == 0U) {
+            if (req_len != 2U || resp_max_len < 3U) {
+                return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
+            }
+            resp[0] = EPD_DIAG_RSP_HARDWARE_SPI;
+            resp[1] = EPD_DIAG_OK;
+            resp[2] = (hal->hw_spi_write != 0 && hal->hw_spi_read != 0) ? 1U : 0U;
+            return 3U;
+        }
+        if (!epd_diag_ctx_is_acquired(ctx)) {
+            return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_NOT_ACQ);
+        }
+        if (epd_diag_ctx_tx_is_active(ctx) ||
+            ctx->state == EPD_DIAG_STATE_BUSY || ctx->queue_count != 0U) {
+            return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_TX_BUSY);
+        }
+        if (op == 1U) {
+            if (req_len < 5U || req[2] > 1U || req[3] == 0U ||
+                req[3] > EPD_DIAG_MAX_DATA_LEN ||
+                req_len != (uint16_t)(4U + req[3])) {
+                return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
+            }
+            if (hal->hw_spi_write == 0 || resp_max_len < 3U) {
+                return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_FORBIDDEN);
+            }
+            status = hal->hw_spi_write(req[2], &req[4], req[3]);
+            resp[0] = EPD_DIAG_RSP_HARDWARE_SPI;
+            resp[1] = status;
+            resp[2] = req[3];
+            return 3U;
+        }
+        if (op == 2U) {
+            uint8_t bytes[EPD_DIAG_MAX_READ_LEN];
+            if (req_len != 5U || req[3] == 0U ||
+                req[3] > EPD_DIAG_MAX_READ_LEN || req[4] > 1U) {
+                return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_LEN);
+            }
+            if (hal->hw_spi_read == 0 || resp_max_len < (uint8_t)(3U + req[3])) {
+                return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_FORBIDDEN);
+            }
+            status = hal->hw_spi_read(req[2], req[3], req[4], bytes);
+            resp[0] = EPD_DIAG_RSP_HARDWARE_SPI;
+            resp[1] = status;
+            resp[2] = req[3];
+            for (i = 0U; i < req[3]; ++i) {
+                resp[3U + i] = (status == EPD_DIAG_OK) ? bytes[i] : 0xFFU;
+            }
+            return (uint8_t)(3U + req[3]);
+        }
+        return epd_diag_error(resp, resp_max_len, EPD_DIAG_ERR_INVALID_PARAM);
     }
 
     case EPD_DIAG_CMD_POWER_PB5: {
@@ -1135,6 +1203,10 @@ static void telink_epd_acquire_pins_safe(void)
 
 static void telink_epd_release_pins_safe(void)
 {
+    /* In factory mode-1 the peripheral is configured before RESET.
+     * Disable it BEFORE floating GPIOs, including on abort/disconnect. */
+    epd_panel_hwspi_end_session();
+    gpio_setup_up_down_resistor(Q420_EPD_RESET, PM_PIN_UP_DOWN_FLOAT);
     telink_set_floating_input(Q420_EPD_CS);
     telink_set_floating_input(Q420_EPD_CLK);
     telink_set_floating_input(Q420_EPD_MOSI);
@@ -1200,6 +1272,139 @@ static void telink_epd_set_pb5_output_low(void)
     gpio_set_output_en(Q420_EPD_PWR_PB5, 1);
 }
 
+static uint8_t telink_epd_read_panel_pin_mask(void)
+{
+    /* Digital levels only: these are NOT voltage measurements. PA7 untouched. */
+    return (uint8_t)((gpio_read(Q420_EPD_BUSY)  ? 0x01U : 0U) |
+                     (gpio_read(Q420_EPD_RESET) ? 0x02U : 0U) |
+                     (gpio_read(Q420_EPD_PWR_PB5) ? 0x04U : 0U) |
+                     (gpio_read(Q420_EPD_CS)    ? 0x08U : 0U) |
+                     (gpio_read(Q420_EPD_DC)    ? 0x10U : 0U) |
+                     (gpio_read(Q420_EPD_MOSI)  ? 0x20U : 0U) |
+                     (gpio_read(Q420_EPD_CLK)   ? 0x40U : 0U));
+}
+
+static uint8_t telink_pin_pair_shift(GPIO_PinTypeDef pin)
+{
+    if (pin & 0x11U) return 0U;
+    if (pin & 0x22U) return 2U;
+    if (pin & 0x44U) return 4U;
+    return 6U;
+}
+
+static void telink_epd_read_panel_pin_regs(
+    uint8_t pin_mask,
+    epd_panel_reg_snapshot_t *out)
+{
+    static const GPIO_PinTypeDef pins[EPD_REG_PIN_COUNT] = {
+        Q420_EPD_BUSY,    /* 0: PA1 */
+        Q420_EPD_RESET,   /* 1: PD4 */
+        Q420_EPD_PWR_PB5, /* 2: PB5 */
+        Q420_EPD_CS,      /* 3: PD2 */
+        Q420_EPD_DC,      /* 4: PB7 */
+        Q420_EPD_MOSI,    /* 5: PB6 */
+        Q420_EPD_CLK,     /* 6: PD7 */
+    };
+    uint8_t i;
+    uint8_t pb_ie = 0U;
+    uint8_t pb_ie_loaded = 0U;
+    uint8_t spi_sp, spi_ctrl, out_en, spi_en;
+
+    if (out == 0) {
+        return;
+    }
+    pin_mask &= EPD_REG_PIN_MASK_ALL;
+    out->pin_mask = pin_mask;
+    out->in_mask = 0U;
+    out->out_mask = 0U;
+    out->oen_mask = 0U;
+    out->ie_mask = 0U;
+    out->func_mask = 0U;
+    out->mux_packed = 0U;
+    out->pull_packed = 0U;
+    out->spi_mux = 0U;
+    out->flags = 0U;
+
+    /* Read-only register observations for selected approved pins. PA7 untouched. */
+    for (i = 0U; i < EPD_REG_PIN_COUNT; ++i) {
+        uint8_t pbit = (uint8_t)(1U << i);
+        GPIO_PinTypeDef pin;
+        uint8_t bit;
+        uint16_t grp;
+        uint8_t shift;
+        uint16_t mux_addr;
+        uint8_t pull_addr;
+        uint8_t mux_val, pull_val;
+
+        if ((pin_mask & pbit) == 0U) {
+            continue;
+        }
+        pin = pins[i];
+        bit = (uint8_t)(pin & 0xFFU);
+        grp = (uint16_t)(pin & 0xF00U);
+
+        if (reg_gpio_in(pin) & bit)   out->in_mask |= pbit;
+        if (reg_gpio_out(pin) & bit)  out->out_mask |= pbit;
+        if (reg_gpio_oen(pin) & bit)  out->oen_mask |= pbit; /* 0=out en, 1=dis */
+        if (reg_gpio_func(pin) & bit) out->func_mask |= pbit; /* 1=AS_GPIO */
+
+        if (grp == GPIO_GROUPB) {
+            /* TLSR8258 Port B input-enable resides in analog register 0xBD. */
+            if (!pb_ie_loaded) {
+                pb_ie = analog_read(areg_gpio_pb_ie);
+                pb_ie_loaded = 1U;
+            }
+            if (pb_ie & bit) out->ie_mask |= pbit;
+        } else {
+            if (reg_gpio_ie(pin) & bit) out->ie_mask |= pbit;
+        }
+
+        shift = telink_pin_pair_shift(pin);
+        mux_addr = (uint16_t)(0x5A8U + ((pin >> 8) << 1) + ((pin & 0xF0U) ? 1U : 0U));
+        mux_val = (uint8_t)((REG_ADDR8(mux_addr) >> shift) & 0x03U);
+        out->mux_packed |= (uint16_t)((uint16_t)mux_val << (2U * i));
+
+        pull_addr = (uint8_t)(0x0EU + ((pin >> 8) << 1) + ((pin & 0xF0U) ? 1U : 0U));
+        pull_val = (uint8_t)((analog_read(pull_addr) >> shift) & 0x03U);
+        out->pull_packed |= (uint16_t)((uint16_t)pull_val << (2U * i));
+    }
+
+    spi_sp = reg_spi_sp;
+    spi_ctrl = reg_spi_ctrl;
+    out_en = reg_pin_i2c_spi_out_en;
+    spi_en = reg_pin_i2c_spi_en;
+    out->spi_mux = (uint8_t)(
+        ((spi_sp & FLD_SPI_ENABLE)          ? 0x01U : 0U) |
+        ((spi_ctrl & FLD_SPI_SHARE_MODE)    ? 0x02U : 0U) |
+        ((out_en & FLD_PIN_PBGROUP_SPI_EN)  ? 0x04U : 0U) |
+        ((out_en & FLD_PIN_PDGROUP_SPI_EN)  ? 0x08U : 0U) |
+        ((spi_en & FLD_PIN_PB6_SPI_EN)      ? 0x10U : 0U) |
+        ((spi_en & FLD_PIN_PD7_SPI_EN)      ? 0x20U : 0U) |
+        ((spi_en & FLD_PIN_PB6_I2C_EN)      ? 0x40U : 0U) |
+        ((spi_en & FLD_PIN_PD7_I2C_EN)      ? 0x80U : 0U));
+
+    out->flags = (uint8_t)(EPD_REG_VALID_IN | EPD_REG_VALID_OUT |
+                           EPD_REG_VALID_OEN | EPD_REG_VALID_IE |
+                           EPD_REG_VALID_FUNC_MUX | EPD_REG_VALID_PULL |
+                           EPD_REG_VALID_SPI_MUX);
+}
+
+static void telink_epd_factory_spi_init(void)
+{
+    /* Matches factory slot 02: SPI mode 0 / divider 2 / shared PB6,
+     * PB7 GPIO D/C, PD4 RESET output with 10k pull-up, PA1 input. */
+    epd_panel_hwspi_init_session();
+    gpio_write(Q420_EPD_RESET, 1U);
+    gpio_set_func(Q420_EPD_RESET, AS_GPIO);
+    gpio_setup_up_down_resistor(Q420_EPD_RESET, PM_PIN_PULLUP_10K);
+    gpio_set_output_en(Q420_EPD_RESET, 1);
+    gpio_set_input_en(Q420_EPD_RESET, 1);
+    gpio_set_output_en(Q420_EPD_BUSY, 0);
+    gpio_set_func(Q420_EPD_BUSY, AS_GPIO);
+    gpio_set_input_en(Q420_EPD_BUSY, 1);
+    gpio_setup_up_down_resistor(Q420_EPD_BUSY, PM_PIN_UP_DOWN_FLOAT);
+}
+
 static const epd_diag_hal_t telink_epd_hal = {
     .acquire_pins_safe = telink_epd_acquire_pins_safe,
     .release_pins_safe = telink_epd_release_pins_safe,
@@ -1212,12 +1417,19 @@ static const epd_diag_hal_t telink_epd_hal = {
     .delay_half_bit = telink_epd_delay_half_bit,
     .delay_half_bit_us = telink_epd_delay_half_bit_us,
     .get_tick = telink_epd_get_tick,
-    .ticks_per_ms = (CLOCK_SYS_CLOCK_HZ / 1000U),
+    /* TLSR8258 system timer is fixed at 16 MHz, even with 24 MHz CPU. */
+    .ticks_per_ms = 16000U,
     .set_mosi_input = telink_epd_set_mosi_input,
     .set_mosi_output = telink_epd_set_mosi_output,
     .read_mosi = telink_epd_read_mosi,
     .set_pb5_floating = telink_epd_set_pb5_floating,
     .set_pb5_output_low = telink_epd_set_pb5_output_low,
+    .hw_spi_write = epd_panel_hwspi_write_frame,
+    .hw_spi_read = epd_panel_hwspi_read_frame,
+    .read_panel_pin_mask = telink_epd_read_panel_pin_mask,
+    .factory_spi_init = telink_epd_factory_spi_init,
+    .factory_spi_release = epd_panel_hwspi_end_session,
+    .read_panel_pin_regs = telink_epd_read_panel_pin_regs,
 };
 
 void epd_diag_init(void)
@@ -1262,7 +1474,7 @@ _attribute_ram_code_ uint8_t epd_diag_handle_command(
         uint8_t op = req[0];
         if (op == EPD_DIAG_CMD_ACQUIRE || op == EPD_DIAG_CMD_QUEUE_SPI ||
             op == EPD_DIAG_CMD_SET_RESET || op == EPD_DIAG_CMD_RELEASE ||
-            op == EPD_DIAG_CMD_READ_SPI ||
+            op == EPD_DIAG_CMD_READ_SPI || op == EPD_DIAG_CMD_HARDWARE_SPI ||
             (op == EPD_DIAG_CMD_POWER_PB5 &&
              (req_len < 2U || req[1] != EPD_DIAG_PB5_OP_QUERY)) ||
             op == EPD_TX_CMD_BEGIN || op == EPD_TX_CMD_APPEND ||

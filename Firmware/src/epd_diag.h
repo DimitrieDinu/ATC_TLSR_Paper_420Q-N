@@ -78,6 +78,7 @@
 #define EPD_DIAG_CMD_STATUS           0x26U
 #define EPD_DIAG_CMD_READ_SPI         0x27U
 #define EPD_DIAG_CMD_POWER_PB5        0x28U
+#define EPD_DIAG_CMD_HARDWARE_SPI     0x29U
 
 /* Phase 5B PB5 power-control operations and diagnostic states */
 #define EPD_DIAG_PB5_OP_FLOAT         0x00U
@@ -107,6 +108,7 @@
 #define EPD_DIAG_RSP_STATUS           0xA6U
 #define EPD_DIAG_RSP_READ_SPI         0xA7U
 #define EPD_DIAG_RSP_POWER_PB5        0xA8U
+#define EPD_DIAG_RSP_HARDWARE_SPI     0xA9U
 
 /* Phase 3 response opcodes */
 #define EPD_TX_RSP_CAPS               0xB0U
@@ -198,6 +200,38 @@ typedef struct {
     uint8_t pb5_state;
 } epd_diag_ctx_t;
 
+/* Read-only MCU GPIO register snapshot for the 7 approved 420Q EPD signals.
+ * Pin index / bitmask order:
+ *   bit 0: PA1 (BUSY)   bit 1: PD4 (RESET)  bit 2: PB5 (POWER)
+ *   bit 3: PD2 (CS)     bit 4: PB7 (D/C)    bit 5: PB6 (SDA)
+ *   bit 6: PD7 (SCK)    bit 7: reserved (must be 0; PA7/SWire never accessed)
+ * All values are MCU register observations, NOT physical PCB voltages. */
+#define EPD_REG_PIN_COUNT       7U
+#define EPD_REG_PIN_MASK_ALL    0x7FU
+
+#define EPD_REG_VALID_IN        0x01U
+#define EPD_REG_VALID_OUT       0x02U
+#define EPD_REG_VALID_OEN       0x04U
+#define EPD_REG_VALID_IE        0x08U
+#define EPD_REG_VALID_FUNC_MUX  0x10U
+#define EPD_REG_VALID_PULL      0x20U
+#define EPD_REG_VALID_SPI_MUX   0x40U
+#define EPD_REG_VALID_SIMULATED 0x80U
+
+typedef struct {
+    uint8_t pin_mask;
+    uint8_t in_mask;      /* Raw reg_gpio_in bit per pin */
+    uint8_t out_mask;     /* Raw reg_gpio_out latch bit per pin */
+    uint8_t oen_mask;     /* Raw reg_gpio_oen bit: 0=output enabled, 1=disabled */
+    uint8_t ie_mask;      /* Raw IE bit: 1=input enabled (analog 0xBD for PB5..7) */
+    uint8_t func_mask;    /* Raw reg_gpio_func bit: 1=AS_GPIO, 0=alt function */
+    uint16_t mux_packed;  /* 2 bits/pin (bits 2*i+1:2*i) from 0x5A8..0x5AF */
+    uint16_t pull_packed; /* 2 bits/pin (bits 2*i+1:2*i) from analog 0x0E..0x15 */
+    uint8_t spi_mux;      /* bit0:0x0A[7], 1:0x09[5], 2:0x5B6[6], 3:0x5B6[7],
+                           * bit4:0x5B7[2], 5:0x5B7[3], 6:0x5B7[6], 7:0x5B7[7] */
+    uint8_t flags;        /* EPD_REG_VALID_* bits */
+} epd_panel_reg_snapshot_t;
+
 /* Hardware abstraction for software SPI + control lines (enables host tests). */
 typedef struct {
     void (*acquire_pins_safe)(void);
@@ -219,6 +253,17 @@ typedef struct {
     /* Phase 5B: opt-in PB5 EPD power-control hooks (never driven HIGH). */
     void (*set_pb5_floating)(void);
     void (*set_pb5_output_low)(void);
+    /* Optional one-shot hardware-SPI backend; null in pure host fixtures. */
+    uint8_t (*hw_spi_write)(uint8_t dc, const uint8_t *bytes, uint8_t count);
+    uint8_t (*hw_spi_read)(uint8_t command, uint8_t count, uint8_t split_cs, uint8_t *out);
+    /* Read-only 420Q panel pin levels, bit order: PA1 BUSY, PD4 RESET,
+     * PB5 PWR, PD2 CS, PB7 DC, PB6 SDA, PD7 SCK. Never samples PA7. */
+    uint8_t (*read_panel_pin_mask)(void);
+    /* Explicit factory mode-1 hardware setup before RESET; script-controlled. */
+    void (*factory_spi_init)(void);
+    void (*factory_spi_release)(void);
+    /* Read-only register-level telemetry for approved EPD signals; never writes. */
+    void (*read_panel_pin_regs)(uint8_t pin_mask, epd_panel_reg_snapshot_t *out);
 } epd_diag_hal_t;
 
 /* Returns 1 if opcode is in 0x20..0x28 or 0x30..0x36. */
