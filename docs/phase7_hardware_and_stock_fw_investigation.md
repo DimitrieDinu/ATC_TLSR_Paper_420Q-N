@@ -16,7 +16,7 @@ Key verified and reported observations:
 
 - **BLE register telemetry (verified MCU register state):** The custom BLE diagnostic firmware (`0x0D` / `0x4D`) configures `PB5`, `PD4`, `PA1`, `PD2`, `PB7`, `PB6`, and `PD7` consistently with the reconstructed factory Mode-1 register configuration at the sampled timestamps, delivers two RESET pulses, and times out cleanly after 20 s waiting for `PA1` (`BUSY_N`) HIGH (`0x1C`). The earlier `PD2` (`CS`) readback drop (`0x0A → 0x02`) was confirmed to be an `IE = 0` input-buffer artifact from Telink SDK `spi_masterCSpin_select()`, not `CS` driving LOW.
 - **Physical multimeter observations (reported, DC steady-state):** With `VDDIO` (pin 15) and `VDD` (pin 16) at `3.34 V` (CP2102) or `2.90 V` (2× AA) and `RST_N` (pin 10) toggling `0 → 3.3 V`, pin 18 (`VDD_15V`, nominal `1.5 V`, spec `1.35–1.65 V`) measured **`0.70 V`** at `3.34 V` supply and **`0.30 V`** at `2.90 V` supply. `BUSY_N` measured `1.3–1.38 V` (`~1.0 V` on AA), `GDR` measured `0 V` DC, and no display refresh occurred.
-- **Stock-firmware & blind forced-refresh probe:** Untouched stock firmware on cold boot runs a temperature/park path (`0x2E764` / `0x2E7D8`) and does not refresh a retail image. A blind forced-refresh probe (`0x025AFC → 0x03F000`) bypassing the factory pre-SPI `BUSY_N` gate was flashed to PCB #1 only; no refresh occurred, though live completion of the trampoline through its final LED/halt instruction was **not independently confirmed** by a flash readback or SRAM execution marker.
+- **Stock-firmware & SRAM-traced probe (execution confirmed):** Untouched stock firmware on cold boot runs a temperature/park path (`0x2E764` / `0x2E7D8`) and does not refresh a retail image. An SRAM-instrumented blind probe (`0x025AFC → 0x03F000`, `patch_03F000_trampoline_trace.bin`, SHA-256 `70e20314fc8b5787178467a7c24697e9acf723f465780be8232a28aa2d2e83fc`) was flashed to PCB #1 and verified by live SWire SRAM readback (`0x0084E000`: `A5 01 02 03 04 05 FF ...`). This proves the stock sequence executed through `PB5` config (`0x3A232`), `PB5` LOW (`0x3A2E4`), HW-SPI init (`0x3A360`), and dual RESET (`0x3A310`), then blocked inside `0x3D284` (which calls `0x3B510 → 0x3B470 → 0x3B2B4` `WAIT_BUSY` after transmitting the JD79668 init registers and `0x41 00` / `0x40` temp-sensor commands) because `BUSY_N` (`PA1`) never asserted HIGH.
 - **Static cross-binary MMIO audit:** Across `420Q-N` factory, `437Q-N` factory, and `ATC_BLE_OEPL`, no additional MMIO or analog-bus addresses beyond standard Telink TLSR8258 registers were identified in statically resolved literal-pool access paths. (This does not logically rule out dynamically computed addresses or pure analog/SiP hardware behavior.)
 
 ---
@@ -160,9 +160,18 @@ Patched: 0x025AFC:  9019 9a80   tjl 0x3f000   ; redirects before 0x2E764 / 0x2E7
            tjl 0x3df4c; tjl 0x3b2b4; tjl 0x3de2c; tpop {pc}
 ```
 
-> **Important caveats on the `0x03F000` probe:**
-> 1. This is a **blind forced-refresh probe**, not a gated end-to-end factory refresh: it intentionally skips `0x3B2B4` (the pre-SPI `BUSY_N` readiness wait).
-> 2. **Execution completion is not independently proven:** no post-flash readback SHA-256 or SRAM trace marker was captured, and the green LED (`PD3`) did not illuminate on its own during the run (it only lit momentarily when probing `BUSY_N` with the multimeter).
+> **Live SRAM execution proof (`patch_03F000_trampoline_trace.bin`, SHA-256 `70e20314fc8b5787178467a7c24697e9acf723f465780be8232a28aa2d2e83fc`):**
+> To independently prove execution, an instrumented version of the `0x03F000` trampoline writing sequential stage breadcrumbs to unused SRAM `0x0084E000` was flashed to PCB #1 (verified full-sector readback), power-cycled with RTS disconnected for 3 s, and read back after `-t 70` halt:
+> - Flash hook readback (`0x025AF8..0x025B07`): `00 A8 05 C1 19 90 80 9A 08 90 6A 9E FB 97 1E 99` (confirms `tjl 0x3f000` at `0x025AFC`).
+> - SRAM marker readback (`0x0084E000..0x0084E00F`): **`A5 01 02 03 04 05 FF FF FF FF FF FF FF FF FF FF`**.
+> - **Decoded execution trace:**
+>   - `A5`: trampoline entered
+>   - `01`: hardware WDT disabled (`[0x00800622] &= ~0x80`)
+>   - `02`: returned from `0x3A232` (`PB5` config)
+>   - `03`: returned from `0x3A2E4` (`PB5` LOW ~10 ms)
+>   - `04`: returned from `0x3A360` (HW-SPI & EPD GPIO init)
+>   - `05`: returned from `0x3A310` (dual RESET pulses)
+>   - Stopped inside `0x3D284` (stage `06` never written): disassembly of `0x3D284` confirms that after sending the JD79668 profile-11 init registers (`0x4D 78`, `0xAE 8F`, `0xBD 80`, `0xB6 0F`, `0x00 07 29`, `0x01 07 00`, `0x03 10 54 44`, `0x30 08`, `0xF0 7D`, `0x61 ...`, `0x65 00 00 00 00`, `0xE3 22`, `0xE7 1C`, `0xE9 01`), `0x3D3AC` calls `0x3B510 → 0x3B470` (`0x41 00`, `0x40` temp sensor) → **`0x3B2B4` (`WAIT_BUSY` for `PA1` HIGH)**. Because `BUSY_N` never asserted HIGH, execution blocked inside `0x3B2B4` before reaching `PON`/`DRF`/`PD3`.
 
 ### 5.4 Per-Board / Per-Panel Test Matrix
 
@@ -171,7 +180,7 @@ Patched: 0x025AFC:  9019 9a80   tjl 0x3f000   ; redirects before 0x2E764 / 0x2E7
 | PCB #1 | Custom BLE diag (`ATC_Paper.bin`, `0x0D`/`0x4D`) | Panel #1 | CP2102 (`3.34 V`) | `0xCD` register parity verified; `BUSY_N` LOW → `0x1C` timeout at 20 s; `VDD_15V = 0.70 V` |
 | PCB #1 | `ATC_BLE_OEPL` (`hanshow_420q_full_1MiB.bin`) | Panel #1 | CP2102 (`3.34 V`) | No refresh; blind SPI temp readback returned `0x00` / `0xFF` |
 | PCB #1 | Untouched stock (`hanshow_factory_complete_1MiB.bin`) | Panel #1, Panel #2 | CP2102 (`3.34 V`) | Cold-boot park (`1.3 → 0 → 3.3 V`); `VDD_15V = 0.70 V`; no refresh (none expected on cold boot) |
-| PCB #1 | Stock + `0x025AFC → 0x03F000` blind probe | Panel #1, Panel #2 | CP2102 (`3.34 V`) & 2× AA (`2.90 V`) | No refresh; `VDD_15V = 0.70 V` (`3.34 V`) / `0.30 V` (`2.90 V`); `GDR = 0 V`; `VGH = 3.2 / 2.8 V`; `BUSY_N = 1.38 / 1.0 V`; trampoline completion unverified |
+| PCB #1 | Stock + `0x025AFC → 0x03F000` traced probe | Panel #1, Panel #2 | CP2102 (`3.34 V`) & 2× AA (`2.90 V`) | **Execution proven via `0x84E000` (`A5 01 02 03 04 05`)**; blocked in `0x3D284 → 0x3B510 → 0x3B470 → 0x3B2B4` (`WAIT_BUSY`); `VDD_15V = 0.70 / 0.30 V`, `GDR = 0 V`, `VGH = 3.2 / 2.8 V`, `BUSY_N = 1.38 / 1.0 V` |
 | PCB #2 | **Untouched stock only** (never patched) | Panel #1, Panel #2 | CP2102 (`3.34 V`) | Cold-boot park (`3.3 V` on SPI pins); `VDD_15V = 0.70 V`; no refresh (none expected on cold boot) |
 
 ---
