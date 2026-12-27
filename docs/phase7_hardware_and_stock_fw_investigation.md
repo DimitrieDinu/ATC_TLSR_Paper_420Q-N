@@ -183,30 +183,36 @@ Patched: 0x025AFC:  9019 9a80   tjl 0x3f000   ; redirects before 0x2E764 / 0x2E7
 | PCB #1 | Stock + `0x025AFC → 0x03F000` traced probe | Panel #1, Panel #2 | CP2102 (`3.34 V`) & 2× AA (`2.90 V`) | **Execution proven via `0x84E000` (`A5 01 02 03 04 05`)**; blocked in `0x3D284 → 0x3B510 → 0x3B470 → 0x3B2B4` (`WAIT_BUSY`); `VDD_15V = 0.70 / 0.30 V`, `GDR = 0 V`, `VGH = 3.2 / 2.8 V`, `BUSY_N = 1.38 / 1.0 V` |
 | PCB #2 | Untouched stock | Panel #1, Panel #2 | CP2102 (`3.34 V`) | Cold-boot park (`3.3 V` on SPI pins); `VDD_15V = 0.70 V`; no refresh (none expected on cold boot) |
 | PCB #2 | Stock + `0x025AFC → 0x03F000` traced probe (`SR2=0x38` OTP lock bits) | Panel #2 | CP2102 (`3.34 V`) | **Execution proven via `0x84E000` (`A5 01 02 03 04 05`)**; blocked identically in `0x3D284 → 0x3B510 → 0x3B470 → 0x3B2B4` (`WAIT_BUSY`); no refresh |
-| PCB #2 | Stock + Phase 7.1 profile-autodetect probe (`patch_03F000_phase71_probe.bin`) | Panel #2 | CP2102 (`3.34 V`) | **Live config & selector proven (`0x84E000..3F`)**: `profile_id = 0x0B (11)`, `fn_ptr = 0x0003D285` (`0x3D284`), `transport = 0x01` (Mode 1), `busy_pol = 0x55` (`PA1` HIGH = READY), `400×300` 4-color; blocked in `0x3B2B4` with `PA_IN = 0x01` (`PA1 = 0`) |
+| PCB #2 | Stock + Phase 7.1 profile-autodetect probe (`patch_03F000_phase71_probe.bin`) | Panel #2 | CP2102 (`3.34 V`) | **Full completion (`stage = 0x5A`)**: `profile_id = 0x0B (11)` → `0x0003D285` (`0x3D284`), `transport = 0x01`, `busy_pol = 0x55`, `400×300` 4-color; pre-init `0x3B2B4` timed out in **`20.074 s`**; dynamically invoked `0x0003D285` executed and returned in **`20.075 s`**; `PA_IN = 0x01` (`PA1 = 0`) at all 3 checkpoints |
 
-### 5.5 Phase 7.1: Live Factory Profile Autodetection Proof (`patch_03F000_phase71_probe.bin`)
+### 5.5 Phase 7.1: Live Factory Profile Autodetection & Full Callback Execution Proof (`patch_03F000_phase71_probe.bin`)
 
-To eliminate any assumption that profile 11 (`0x3D284`) was merely inferred statically, a second trampoline (`patch_03F000_phase71_probe.bin`, SHA-256 `d7c86684fa957035b5a055c94021d05fa34a9ea11b1ec28b5e6e2c29e793c76b`) was executed on PCB #2 after real factory boot (`0x25A8C..0x25AF4`) loaded flash config and ran `0x3B340`. It dynamically read `config[14]` (`[0x00843C0E]`), indexed Hanshow's callback table `0x00039BA8[profile_id]`, snapshotted all 32 bytes of `0x00843C00..0x00843C1F`, and executed `0x3A232 → 0x3A2E4 → 0x3A360 → 0x3A310 → 0x3B2B4 → fn()`.
+To eliminate any assumption that profile 11 (`0x3D284`) was merely inferred statically — and to prove both **profile chosen** and **profile executed to return** — a second trampoline (`patch_03F000_phase71_probe.bin`, SHA-256 `d7c86684fa957035b5a055c94021d05fa34a9ea11b1ec28b5e6e2c29e793c76b`) was executed on PCB #2 after real factory boot (`0x25A8C..0x25AF4`) loaded flash config and ran `0x3B340`. It dynamically read `config[14]` (`[0x00843C0E]`), indexed Hanshow's callback table `0x00039BA8[profile_id]`, snapshotted all 32 bytes of `0x00843C00..0x00843C1F`, and executed `0x3A232 → 0x3A2E4 → 0x3A360 → 0x3A310 → 0x3B2B4 → fn()` via `tjex r3`.
 
-Raw 64-byte SWire SRAM readback (`0x0084E000..0x0084E03F`, captured at 5 s on PCB #2):
+Raw 64-byte SWire SRAM readback (`0x0084E000..0x0084E03F`, completed run on PCB #2):
 ```text
-84E000  71 0B 01 55 85 D2 03 00 05 01 FF EB 38 13 7C 05
-84E010  FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF
+84E000  71 0B 01 55 85 D2 03 00 5A 01 01 EB 10 18 7A 05
+84E010  C0 E8 9E 18 01 FF FF FF 78 20 C4 2B FF FF FF FF
 84E020  A4 01 00 90 01 2C 01 00 04 01 00 00 00 00 0B 28
 84E030  01 55 00 00 03 00 00 00 00 00 00 00 00 00 00 00
 ```
 
-Decoded live factory state:
-- **Magic / Stage:** `0x71`, stage `0x05` (completed `0x3A232`, `0x3A2E4`, `0x3A360`, `0x3A310`; inside 20 s `0x3B2B4` `WAIT_BUSY`).
+Decoded live factory state and timing (fixed 16 MHz system timer):
+- **Magic / Final stage:** `0x71`, **`stage = 0x5A`** (every stage `01 → 02 → 03 → 04 → 05 → 06 → 07 → 5A` completed and halted cleanly).
 - **Live selected profile (`[0x00843C0E]`):** **`0x0B` (11)** → table `0x39BA8[11]` = **`0x0003D285`** (`0x3D284 | 1`, JD79668 initializer).
-- **Live panel geometry (`0x00843C00..08`):** model `0x01A4` (**420**), width `0x0190` (**400**), height `0x012C` (**300**), colors `0x04` (**4-color BWRY**), sub-type `0x28`.
-- **Live transport mode (`[0x00843C10]`):** **`0x01`** (Mode 1 HW-SPI).
-- **Live BUSY polarity (`[0x00843C11]`):** **`0x55`** (`!= 0xAA`, meaning `PA1` HIGH = READY, LOW = BUSY).
-- **Live `PA_IN` (`0x00800580`) at `0x3B2B4` entry:** **`0x01`** (`bit 1` = `PA1`/`BUSY_N` = **`0`**).
-- **Original WDT register (`[0x00800622]`):** `0xEB` (`FLD_TMR_WD_EN` bit 7 = `1`); 16 MHz tick at `0x3B2B4` entry: `0x057C1338` (`5.751 s` post-boot).
+- **Live panel geometry (`0x00843C00..0F`):** model `0x01A4` (**420**), width `0x0190` (**400**), height `0x012C` (**300**), colors `0x04` (**4-color BWRY**), sub-type `0x28`.
+- **Live transport mode (`[0x00843C10]`):** **`0x01`** (Mode 1 HW-SPI); **BUSY polarity (`[0x00843C11]`):** **`0x55`** (`!= 0xAA`, `PA1` HIGH = READY).
+- **Original WDT register (`[0x00800622]`):** `0xEB` (`FLD_TMR_WD_EN` bit 7 = `1`).
+- **Pre-init `0x3B2B4` (`WAIT_BUSY`) timing:**
+  - `tick_pre`  (`+0x0C..0F`) = `0x057A1810` (`5.743 s` post-boot)
+  - `tick_post` (`+0x10..13`) = `0x189EE8C0` (`25.817 s` post-boot)
+  - **Duration:** `0x1324D0B0` = `321,179,824` ticks = **`20.0737 s`** (matches `20,001 × 1 ms` timeout).
+- **Dynamically invoked `0x0003D285` (`0x3D284`) timing:**
+  - `tick_end` (`+0x18..1B`) = `0x2BC42078` (`45.892 s` post-boot)
+  - **Duration:** `0x132537B8` = `321,206,200` ticks = **`20.0754 s`** (`~1.65 ms` for the JD79668 SPI register sequence + `20.074 s` for its internal `0x3B510 → 0x3B470 → 0x3B2B4` timeout).
+- **Live `PA_IN` (`0x00800580`) at all 3 checkpoints:** **`0x01`** before `0x3B2B4`, **`0x01`** after `0x3B2B4`, **`0x01`** after `0x3D284` returned (`bit 1` = `PA1`/`BUSY_N` stayed **`0`** throughout).
 
-This decisively rules out profile-selection, transport-mode, and BUSY-polarity mismatches on the live factory firmware.
+This decisively proves both **profile selection** and **full callback execution/return** on the live factory firmware, ruling out profile-selection, transport-mode, BUSY-polarity, and silent crash/hang hypotheses.
 
 ---
 
