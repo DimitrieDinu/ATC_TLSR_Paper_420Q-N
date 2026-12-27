@@ -3,31 +3,55 @@
 **Date:** 2026-12-27  
 **Branch:** `feature/420q-hwspi-panel-io`  
 **Target hardware:** Hanshow Nebular Pro 420Q-N (2 PCBs × 2 panels tested)  
-**Factory ground truth:** `hanshow_factory_complete_1MiB.bin` (SHA-256 `efbd929b75567db554bf68905b21605254e42fcdbfea9b03e2c9a6e5170906b2`)
+**Factory ground truth:** `hanshow_factory_complete_1MiB.bin` (SHA-256 `efbd929b75567db554bf68905b21605254e42fcdbfea9b03e2c9a6e5170906b2`)  
+**Reference datasheet:** Jadard **JD79668AA Data Sheet** v1.0.4 (application schematic p. 9, GPIO timing p. 10, pin definitions pp. 12–13, DC characteristics p. 66)
 
 ---
 
 ## 1. Executive Summary
 
-Live BLE register telemetry (`0x0D` / `0x4D`), physical multimeter measurements on the PCB pads and FPC gold fingers, untouched and patched stock-firmware testing across two PCBs and two panels, and a cross-binary MMIO audit (`420Q` factory, `437Q` factory, and `ATC_BLE_OEPL`) all converge on the same conclusion:
+**Current diagnosis:** Reproducible EPD bring-up failure with abnormally low `VDD_15V` (FPC pin 18) and floating `BUSY_N` (FPC pin 9). The root cause remains **unresolved** between (a) the panel/controller silicon, (b) the `VDD_15V` decoupling / interface passives, and (c) the board-side `HS9118` SiP circuit. Off-board isolation on a verified 24-pin EPD adapter is required before attributing the fault to a defective panel batch.
 
-- **The custom BLE diagnostic firmware matches the factory Mode-1 initialization register-for-register.** The earlier `PD2` CS readback discrepancy was confirmed to be an `IE = 0` input-buffer artifact from Telink SDK `spi_masterCSpin_select()`.
-- **The EPD controller (`JD79668`) digital core is not powering up on either panel.** Pin 18 (`VDD` / `VDD_15V`, the internal 1.5 V core LDO output) never regulates to 1.5 V; instead it tracks `VBAT` with a fixed ~2.6 V offset (`0.7 V` at `3.34 V` `VBAT`, dropping to `0.3 V` at `2.9 V` `VBAT`).
-- **`BUSY` remains floating (`1.0–1.38 V`), `GDR` remains `0 V` (boost never switches), and blind SPI readback returns only `0x00` / `0xFF`.**
-- **No undocumented `HS9118` SiP registers exist in firmware.** Both `420Q-N` and `437Q-N` factory images use only standard Telink TLSR8258 MMIO and analog registers.
+Key verified and reported observations:
 
-All firmware, SPI-mode, and power-supply hypotheses have been exhausted. Isolating a dead `25 05 05` panel batch from an `HS9118` SiP hardware fault now requires testing one panel off-board on a standard 24-pin EPD breakout (e.g., DESPI-C02).
+- **BLE register telemetry (verified MCU register state):** The custom BLE diagnostic firmware (`0x0D` / `0x4D`) configures `PB5`, `PD4`, `PA1`, `PD2`, `PB7`, `PB6`, and `PD7` consistently with the reconstructed factory Mode-1 register configuration at the sampled timestamps, delivers two RESET pulses, and times out cleanly after 20 s waiting for `PA1` (`BUSY_N`) HIGH (`0x1C`). The earlier `PD2` (`CS`) readback drop (`0x0A → 0x02`) was confirmed to be an `IE = 0` input-buffer artifact from Telink SDK `spi_masterCSpin_select()`, not `CS` driving LOW.
+- **Physical multimeter observations (reported, DC steady-state):** With `VDDIO` (pin 15) and `VDD` (pin 16) at `3.34 V` (CP2102) or `2.90 V` (2× AA) and `RST_N` (pin 10) toggling `0 → 3.3 V`, pin 18 (`VDD_15V`, nominal `1.5 V`, spec `1.35–1.65 V`) measured **`0.70 V`** at `3.34 V` supply and **`0.30 V`** at `2.90 V` supply. `BUSY_N` measured `1.3–1.38 V` (`~1.0 V` on AA), `GDR` measured `0 V` DC, and no display refresh occurred.
+- **Stock-firmware & blind forced-refresh probe:** Untouched stock firmware on cold boot runs a temperature/park path (`0x2E764` / `0x2E7D8`) and does not refresh a retail image. A blind forced-refresh probe (`0x025AFC → 0x03F000`) bypassing the factory pre-SPI `BUSY_N` gate was flashed to PCB #1 only; no refresh occurred, though live completion of the trampoline through its final LED/halt instruction was **not independently confirmed** by a flash readback or SRAM execution marker.
+- **Static cross-binary MMIO audit:** Across `420Q-N` factory, `437Q-N` factory, and `ATC_BLE_OEPL`, no additional MMIO or analog-bus addresses beyond standard Telink TLSR8258 registers were identified in statically resolved literal-pool access paths. (This does not logically rule out dynamically computed addresses or pure analog/SiP hardware behavior.)
 
 ---
 
-## 2. Hardware Identification
+## 2. Hardware Identification & Pin Mapping
 
 ### 2.1 PCB & MCU/SiP
-- **SoC / SiP:** Custom Hanshow **`HS9118`** SiP (TLSR8258-compatible core). Most EPD decoupling and boost components appear integrated inside the SiP package; external components near the EPD circuit are limited to one `2R2` resistor (`RESE`), one flat inductor, one ceramic capacitor, and one two-terminal diode/cap (plus RF antenna matching).
-- **Exposed PCB test pads next to 24-pin ZIF connector:** `GDR`, `RESE`, `VSH2`, `GND`, `DC`, `VBAT`, `SDA`, `VDD`, `VSH1`, `VGH`, `VSL`, `VGL`, `VCOM`, `CK`, `RST`, `BUSY`, `CS`.
-- **No exposed test pad** was found for `PB5`.
+- **SoC / SiP:** Custom Hanshow **`HS9118`** SiP (TLSR8258-compatible core). External components near the EPD circuit are limited to one `2R2` resistor (`RESE`), one flat inductor, one ceramic capacitor, and one two-terminal diode/cap (plus RF matching); remaining EPD passives appear integrated inside the SiP or panel glass.
+- **Exposed PCB test pads next to 24-pin ZIF connector:** `GDR`, `RESE`, `VSH2`, `GND`, `DC`, `VBAT`, `SDA`, `VDD`, `VSH1`, `VGH`, `VSL`, `VGL`, `VCOM`, `CK`, `RST`, `BUSY`, `CS`. (`PB5` has no exposed test pad.)
 
-### 2.2 Panels (2 Units Tested)
+### 2.2 Signal Mapping (FPC Pin ↔ PCB Silkscreen ↔ JD79668AA Datasheet)
+
+> **Terminology note:** On the JD79668AA datasheet, **pin 16** is primary `2.3–3.6 V` `VDD` (often labeled `VCI` on generic 24-pin diagrams), whereas **pin 18** is the internal `1.5 V` core regulator pin **`VDD_15V`** (silkscreened `VDD` on the Hanshow PCB). The table below maps all three naming conventions explicitly to avoid confusion.
+
+| FPC Pin | PCB Silkscreen | JD79668AA Signal | MCU GPIO (Mode 1) | Function |
+|---:|---|---|---|---|
+| 2 | `GDR` | `GDR` | — | Booster MOSFET gate drive |
+| 3 | `RESE` | `RESE` | — | Booster current-sense resistor (`2R2`) |
+| 8 | *(tied to GND)* | `BS` / `BS1` | — | `0 V` (GND) → **4-wire 8-bit SPI** |
+| 9 | `BUSY` | `BUSY_N` | `PA1` (input-only) | `0` = busy, `1` = ready |
+| 10 | `RST` | `RST_N` | `PD4` | Active-LOW hardware reset |
+| 11 | `DC` | `DC` | `PB7` | Command (`0`) / Data (`1`) |
+| 12 | `CS` | `CSB` | `PD2` | Active-LOW SPI chip select |
+| 13 | `CK` | `SCL` | `PD7` | SPI clock (Mode 0, div 2) |
+| 14 | `SDA` | `SDA` | `PB6` | Bidirectional half-duplex SPI data |
+| 15 | `VBAT` | `VDDIO` | — | I/O logic supply (`2.3–3.6 V`) |
+| 16 | `VBAT` | `VDD` (`VCI`) | — | Primary supply (`2.3–3.6 V`) |
+| 17 | `GND` | `VSS` | — | Ground (`0 V`) |
+| **18** | **`VDD`** | **`VDD_15V`** | — | **Internal 1.5 V core LDO output (spec `1.35–1.65 V`, external cap to GND)** |
+| 21 | `VGH` | `VGP` / `VGH` | — | Positive gate supply |
+| 23 | `VGL` | `VGN` / `VGL` | — | Negative gate supply |
+
+Continuity was verified from the PCB SPI pads (`CS`, `DC`, `CK`, `SDA`, `RST`, `BUSY`) to the corresponding FPC fingers. `BS1 = GND` matches the firmware's 4-wire 8-bit SPI Mode 0 (`CPOL = 0, CPHA = 0`) configuration with `spi_set_share_mode_en()`.
+
+### 2.3 Panels (2 Units Tested)
 Both panels arrived displaying static retail images and have never been observed refreshing:
 
 | Attribute | Panel #1 | Panel #2 |
@@ -35,104 +59,158 @@ Both panels arrived displaying static retail images and have never been observed
 | Back marking | `AN0420A300-400BJ668-L04` / `HS19-005327-L2` / `SPQ15S-V01 018526` | `AN0420A300-400BJ668-L04` / `HS19-005327-L2` / `SPQ15S-V01 021138` |
 | Production timestamp | `25 05 05 16:04` | `25 05 05 20:35` |
 | FPC marking | `AYD-2510` / `HS-E4.2LE-V4.0-C` | `AYD-2510` / `HS-E4.2LE-V4.0-C` |
-| Controller IC | **Jadard JD79668** (4.2" 400×300 BWRY; factory profile 11 at `0x3D284`) | Same |
-
-### 2.3 SPI Bus Mode Confirmation
-- FPC pin 8 (`BS1`) is tied to **`GND` (`0 V`)**, selecting **4-wire 8-bit SPI** with a separate `D/C#` line.
-- Firmware uses **SPI Mode 0** (`CPOL = 0`, `CPHA = 0`, MSB-first), hardware SPI divider `2`, half-duplex shared data (`spi_set_share_mode_en()`) on `PB6` (`SDA`), clock on `PD7` (`SCK`), GPIO `PD2` (`CS#`), and GPIO `PB7` (`D/C#`).
-- Continuity was verified from all SPI pads (`CS`, `DC`, `CK`, `SDA`, `RST`, `BUSY`) directly to the corresponding FPC gold fingers.
+| Inferred controller | **Jadard JD79668 / JD79668AA** (4.2" 400×300 BWRY; factory profile 11 at `0x3D284`) | Same |
 
 ---
 
 ## 3. Custom BLE Firmware Telemetry Verification (MCU Register Observations)
 
-> **Note:** All `0xCD` and `0xCA` trace values below are **MCU register observations**, not physical PCB voltage measurements.
+> **Scope restriction:** All `0xCD` and `0xCA` trace values are **MCU register observations at sampled timestamps**. They do not measure analog PCB voltages, signal edge shapes, or full factory execution timing equivalence.
 
-Running `docs/Hanshow420Q_Factory_Mode1_RegTelemetry.xml` (commit `f762214`) against `420Q_02A439` (`A4:C1:38:02:A4:39`) produced:
-- Capability query `4C` → `CC 01 03` (factory SPI setup `0x0C` + GPIO register telemetry `0x0D`/`0x4D` supported).
-- All 10 register snapshots (tags `00`–`07`, `FE`, `FF`) retrieved cleanly via `0x4D`:
-  - **Before factory SPI setup (`00`, `01`):** `PB5` transitioned cleanly to `OEN = 0, OUT = 0` (driven LOW); `PD2` (`CS`) had `IE = 1, OEN = 0, OUT = 1, IN = 1`.
-  - **After factory HW-SPI setup (`02`–`07`, `FE`, `FF`):**
-    - `PD2` (`CS`) showed **`OUT = 1, OEN = 0, IE = 0, IN = 0`** — confirming that `CS` remained driven HIGH and that the earlier `0x0A → 0x02` snapshot drop was solely caused by Telink SDK `spi_masterCSpin_select()` disabling `PD2`'s input buffer (`IE = 0`).
-    - `PD4` (`RESET`) toggled `OUT = 1 → 0 → 1 → 0 → 1` with 10 kΩ pull-up enabled.
-    - `PB6` (`SDA`) and `PD7` (`SCK`) were switched to HW-SPI alternate function (`GPIO_FUNC = 0`), while `PB7` (`D/C#`) remained GPIO output (`GPIO_FUNC = 1, OEN = 0`).
-    - `PA1` (`BUSY`) remained input-only floating (`OEN = 1, IE = 1, PULL = FLOAT, IN = 0`).
-- Script timed out deterministically after 20 s with `0x1C` (`C5 01 07 01 4D 00 15 00 00 1C 00`).
-
----
-
-## 4. Physical Multimeter Measurements
-
-Voltages were measured on both the PCB test pads and the exposed FPC gold fingers (with the FPC fully seated):
-
-| Signal | FPC Pin | CP2102 (`3.34 V`) + Panel | 2× AA (`2.9 V`) + Panel | Panel Unplugged | Notes |
-|---|---:|---|---|---|---|
-| `VBAT` / `VDDIO` / `VCI` | 15, 16 | `3.34 V` | `2.9 V` | `3.34 V` | Wired straight to `VBAT`; always powered even when `PB5` is idle |
-| `VSS` / `BS1` | 17, 8 | `0 V` | `0 V` | `0 V` | Grounded; `BS1 = 0 V` selects 4-wire SPI |
-| `RST` (`RES#`) | 10 | Toggles `0 → 3.3 V` | — | Toggles `0 → 3.3 V` | Verified toggling on FPC finger |
-| **`VDD` (`VDD_15V`)** | **18** | **`0.7 V`** | **`0.3 V`** | **`0 V`** | Expected `~1.5 V` regulated output; tracks `VBAT` (~2.6 V drop). Diode test unplugged: `OL`; FPC `VSS–VDD` resistance: `0.5 MΩ` |
-| `BUSY` | 9 | `1.3–1.38 V` | `1.0 V` | `1.3 V` (pins released) | Floating high-Z; MCU reads logic `0` |
-| `VGH` | 21 | `3.2 V` | `2.8 V` | — | `VBAT` minus one diode drop (boost not switching) |
-| `VGL` | 23 | `68 mV` | — | — | Boost inactive |
-| `VSH1` | 20 | `2.7 V` | — | — | Passive / unboosted |
-| `VCOM` | 24 | `0.94 → 0.87 V` | — | — | Unregulated drift |
-| `GDR` | 2 | `0 V` | `0 V` | — | Boost gate drive never activates |
-
-**Key electrical finding:** A healthy JD79668's internal 1.5 V digital core regulator (`VDD`, pin 18) regulates flat at `~1.5 V` once `VCI`/`VDDIO` are present and `RES#` is pulsed HIGH, independent of `VBAT` (`2.9 V` vs `3.34 V`). Observing `VDD` drop from `0.7 V` to `0.3 V` when `VBAT` drops from `3.34 V` to `2.9 V` indicates passive leakage rather than an active 1.5 V regulator.
+Running `docs/Hanshow420Q_Factory_Mode1_RegTelemetry.xml` (commit `f762214`) on `420Q_02A439` (`A4:C1:38:02:A4:39`) recorded:
+- Capability query `4C` → `CC 01 03` (factory HW-SPI setup `0x0C` + GPIO register telemetry `0x0D`/`0x4D`).
+- All 10 register snapshots (tags `00`–`07`, `FE`, `FF`) via `0x4D`:
+  - `PB5`: `OEN = 0, OUT = 0` (driven LOW).
+  - `PD2` (`CS`): `OUT = 1, OEN = 0, IE = 0, IN = 0` after factory HW-SPI setup — resolving the earlier `0x0A → 0x02` snapshot discrepancy as an `IE = 0` readback artifact from `spi_masterCSpin_select()`.
+  - `PD4` (`RST_N`): `OUT = 1 → 0 → 1 → 0 → 1` with 10 kΩ pull-up.
+  - `PB6` (`SDA`) and `PD7` (`SCL`): HW-SPI alternate function (`GPIO_FUNC = 0`); `PB7` (`DC`): GPIO output (`GPIO_FUNC = 1, OEN = 0`).
+  - `PA1` (`BUSY_N`): input-only floating (`OEN = 1, IE = 1, PULL = FLOAT, IN = 0`).
+- Script ended cleanly at `WAIT_BUSY` with timeout `0x1C` (`C5 01 07 01 4D 00 15 00 00 1C 00`) after ~20 s; no SPI bytes were transmitted on this gated path.
 
 ---
 
-## 5. Stock Firmware & Live SRAM/GPIO Investigation
+## 4. Physical Multimeter Measurements (Reported, DC Steady-State)
 
-### 5.1 Untouched Stock Boot Behavior
-- Reflashed `hanshow_factory_complete_1MiB.bin` onto PCB #1 and compared against untouched PCB #2.
-- Built a read-only SWire SRAM/register reader (`TLSR825xComFlasher_sram.py` with `--halt` and `--read-settle-ms`) and captured two full 64 KiB SRAM snapshots (`sram_factory_live.bin`, `sram_factory_live2.bin`, 0 read failures).
-- **Finding:** Untouched stock firmware does **not** trigger a display refresh on cold boot. At `0x25AFC..0x25B00`, it executes `0x2E764` (`0x3A854`, 100 kΩ pull-downs → `0 V`) followed by `0x2E7D8` (`0x39AB8` temperature read + `0x3A5AA`, 10 kΩ pull-ups → `3.3 V`).
-- The `BUSY` transition `1.3 V → 0 V → 3.3 V` observed right after reset on untouched stock firmware also occurred with the panel **unplugged** (alongside all SPI pins parking at `3.3 V`) — confirming it was MCU pull-down/pull-up parking, not panel activity.
+> **Instrument limitation:** Measurements below were taken with a DC multimeter on PCB test pads and seated FPC gold fingers. A DC multimeter cannot rule out brief switching pulses on `GDR`, transient `VDD_15V` startup blips, or short brownouts.
 
-### 5.2 Patched Stock-Firmware Direct Refresh Test
-To test the panel using Hanshow's own stock initialization and refresh functions without RF infrastructure, a reversible 2-sector test patch was run on PCB #1:
-- **Hook (`0x25AFC`):** Redirected cold boot (after stock `cpu_wakeup_init`, `clock_init`, and `gpio_init`, before `0x2E764`/`0x2E7D8`) to a trampoline in empty padding at `0x03F000`.
-- **Trampoline (`0x03F000`):** Disabled hardware WDT (`0x00800622` bit 7), then called the stock sequence directly:
-  `0x3A232` (PB5 config) → `0x3A2E4` (PB5 LOW 10 ms) → `0x3A360` (HW-SPI init) → `0x3A310` (dual RESET pulses) → `0x3D284` (JD79668 profile-11 init) → `PON (0x04)` → `500 ms` → `DRF (0x12 00)`, then halted in place without sending Deep Sleep (`0x07`).
-- **Result across all 4 hardware combinations (PCB #1/#2 × Panel #1/#2) and both power sources (`3.34 V` CP2102 and `2.9 V` 2× AA):**
-  - No display refresh occurred.
-  - `VDD` stayed at `0.7 V` (`3.34 V`) / `0.3 V` (`2.9 V`), `GDR = 0 V`, `VGH = 2.8–3.2 V`, `BUSY = 1.0–1.38 V`.
-- **Blind SPI readback:** Temperature readback ignoring `BUSY` (tested under `ATC_BLE_OEPL`) returned only `0x00` and `0xFF`.
+| Signal (FPC Pin) | CP2102 (`3.34 V`) + Panel | 2× AA (`2.90 V`) + Panel | Panel Unplugged | Notes |
+|---|---:|---:|---:|---|
+| `VDDIO` / `VDD` (15, 16) | `3.34 V` | `2.90 V` | `3.34 V` | Wired straight to `VBAT`; always present regardless of `PB5` |
+| `VSS` / `BS1` (17, 8) | `0 V` | `0 V` | `0 V` | Grounded |
+| `RST_N` (10) | Toggles `0 → 3.3 V` | not recorded | Toggles `0 → 3.3 V` | Verified toggling on FPC finger |
+| **`VDD_15V` (18)** | **`0.70 V`** | **`0.30 V`** | **`0 V`** | Below `1.35–1.65 V` operating spec; tracks `VBAT` (~2.6 V drop). Unplugged diode test: `OL`; unplugged FPC `VSS–VDD_15V` resistance: `0.5 MΩ` |
+| `BUSY_N` (9) | `1.30–1.38 V` | `1.0 V` | `1.3 V` (pins released) | Indeterminate logic level; MCU reads `0` |
+| `VGH` / `VGP` (21) | `3.2 V` | `2.8 V` | — | Near `VBAT` minus one diode drop |
+| `VGL` / `VGN` (23) | `68 mV` | — | — | No sustained negative boost |
+| `VSH1` (20) | `2.7 V` | — | — | No sustained high-voltage boost |
+| `VCOM` (24) | `0.94 → 0.87 V` | — | — | Drifting / unregulated |
+| `GDR` (2) | `0 V` | `0 V` | — | No sustained DC gate drive |
 
----
-
-## 6. Cross-Firmware Binary Audit (`420Q` vs `437Q` vs `ATC_BLE_OEPL`)
-
-To rule out an undocumented `HS9118` SiP power/PMIC register, all peripheral MMIO (`0x00800000..0x00800FFF`) and analog-bus (`0x008000B8`) accesses were audited across:
-- `hanshow_factory_complete_1MiB.bin` (420Q-N factory, 1 MiB `EB 60 14`)
-- `437qn/DumpTLSR825x.bin` and `437qn/tag-026255-eb6013-DumpTLSR825x.bin` (437Q-N factory, 512 KiB `EB 60 13`)
-- `hanshow_420q_full_1MiB.bin` (`ATC_BLE_OEPL`)
-
-Findings:
-1. `420Q-N` and `437Q-N` factory binaries are compiled from the **same Hanshow codebase** and share the identical Mode-1 cold-start table at `0x39A04` (`00 01 02 03 05 04 05 FF`).
-2. **Zero undocumented `HS9118` registers exist** in either factory binary. Every MMIO address (`0x580..0x5B7` GPIO/mux, `0x08/0x09` SPI, `0x622..0x634` timer/WDT, `0xC00` DMA, `0x406/0xF15` RF, `0x90..0x9D` UART/PWM) and every analog access (`0x008000B8`) is standard Telink TLSR8258 SDK.
-3. Alternative factory init paths (Mode 0, Mode 2, `config[14] == 17/22`, and the other 24 profile initializers) were audited and ruled out (`config[14] = 4` in this tag's flash; `400BJ668` confirms JD79668 profile 11 `0x3D284`; all profiles require `VDD = 1.5 V` after hardware RESET before SPI traffic).
-4. **`PB5` on this board:** In shared Hanshow firmware, `PB5` is an active-LOW power-enable (historically driving an external P-MOSFET on discrete PCBs). Because `VCI`/`VDDIO` are wired directly to `VBAT` on this `HS9118` board, `PB5` is either legacy/unused on this PCB revision or gates an internal passive/sleep path inside the SiP — it is not withholding `VCI`/`VDDIO`.
+The ~0.4 V drop in `VDD_15V` (`0.70 V → 0.30 V`) tracking the ~0.44 V drop in `VBAT` (`3.34 V → 2.90 V`) suggests the 1.5 V regulator is not actively regulating under these test conditions. However, without isolating the pin-18 decoupling capacitor, PCB trace/SiP net, and supply impedance under transient load, this observation alone cannot distinguish failed controller silicon from an external passive/loading/connection fault.
 
 ---
 
-## 7. Remaining Hypotheses & Recommended Next Steps
+## 5. Stock-Firmware Testing, Patch Manifest & TC32 Disassembly
 
-Without a standalone EPD breakout or logic analyzer, two possibilities remain indistinguishable while the panels remain plugged into the `HS9118` PCBs:
+### 5.1 Untouched Stock Cold-Boot Behavior & Live SRAM Snapshots
+- Reflashed `hanshow_factory_complete_1MiB.bin` onto PCB #1; kept PCB #2 on its untouched factory flash.
+- Captured two 64 KiB SRAM snapshots (`sram_factory_live.bin`, `sram_factory_live2.bin`, 0 SWire failures) using `TLSR825xComFlasher_sram.py --halt`.
+- On cold boot (`0x25AFC..0x25B00`), untouched stock firmware does **not** refresh the display: it calls `0x2E764` (`0x3A854`, 100 kΩ pull-downs → `0 V`) and `0x2E7D8` (`0x39AB8` temperature read + `0x3A5AA`, 10 kΩ pull-ups → `3.3 V`). The `1.3 V → 0 V → 3.3 V` transition observed on `BUSY_N` after reset on untouched stock boot also occurred with the panel **unplugged** (alongside all SPI pins parking at `3.3 V`), indicating MCU pull-down/pull-up parking rather than panel activity.
 
-1. **Dead / factory-reject panel batch (most likely):** Both panels share the same `25 05 05` production date (4 hours apart), have never been seen refreshing, and exhibit identical passive `VDD` leakage (`0.7 V` @ `3.34 V`, `0.3 V` @ `2.9 V`), floating `BUSY`, and `0x00`/`0xFF` SPI readback.
-2. **An unobservable `HS9118` SiP hardware/passive issue** affecting `VDD` decoupling or internal panel rails.
+### 5.2 Patch Artifact Manifest (All Files 4,096 Bytes, Verified Against 1 MiB Factory Dump)
 
-### Recommended Hardware Isolation
-- Test one `AN0420A300-400BJ668-L04` panel on a standard **24-pin EPD breakout** (e.g., DESPI-C02 with a 1 µF cap on `VDD` and an ESP32/Arduino) to verify whether `VDD` regulates to `1.5 V` and `BUSY` responds off-board.
-- Optionally probe `VDD` during power-up/reset with an oscilloscope or logic analyzer to check for transient brownout/collapse.
+All three `orig_*` backups match the corresponding 4 KiB sector of `hanshow_factory_complete_1MiB.bin` byte-for-byte:
 
-### PCB #1 Restore Commands (SWire)
-From `TlsrComSwireWriter` (unlocks `SR1=0x2C` via blank sector `0x040000`, then restores the two patched sectors):
+| Sector Base | Factory Fill | Original Backup & SHA-256 | Patch Binary & SHA-256 | Changed Bytes | Status |
+|---|---|---|---|---:|---|
+| `0x025000` | Code | `orig_025000_backup.bin`<br>`2b17c2efd56f3e739b0e57aa4fb43568a4701a2f30a2cbea36c9d84295844b50` | `patch_025000_boot_refresh.bin`<br>`ae743f5f9090946ce257c00657b244e0f440ae54ce490ecc18fb118a48f6c204` | 3 | Active hook on PCB #1 |
+| `0x03F000` | All `0x00` | `orig_03F000_zeros.bin`<br>`ad7facb2586fc6e966c004d7d1d16b024f5805ff7cb47c7a85dabd8b48892ca7` | `patch_03F000_trampoline.bin`<br>`a3a41ef443c3a79066eab97a3282457518671e3fbd1f0845f86c89a471fbde74` | 80 | Active blind-probe trampoline on PCB #1 |
+| `0x040000` | All `0xFF` | `orig_040000_blank.bin`<br>`f47a8ec3e9aff2318d896942282ad4fe37d6391c82914f54a5da8a37de1300c6` | `patch_040000_trampoline.bin`<br>`c8625a42125cd1b47503bea9e785e59a963b7b508002ffdedf44b78c492e90b8` | 47 | **Superseded** earlier variant on 256 KiB XIP boundary; sector later erased to `0xFF` during unlock (`es 0x040000 0x1000`) |
+
+### 5.3 Verified TC32 Disassembly (`tc32-elf-objdump -D -b binary -m tc32 -M force-thumb`)
+
+**Hook at `0x025AFC` (`patch_025000_boot_refresh.bin`):**
+```text
+Factory: 0x025AFC:  9008 9e32   tjl 0x2e764
+Patched: 0x025AFC:  9019 9a80   tjl 0x3f000   ; redirects before 0x2E764 / 0x2E7D8
+```
+
+**Active blind forced-refresh probe (`patch_03F000_trampoline.bin`):**
+```text
+0x03F000:  6500        tpush    {lr}
+0x03F002:  0b13        tloadr   r3, [pc, #76]   ; literal 0x00800622 (at 0x03F050)
+0x03F004:  481a        tloadrb  r2, [r3, #0]
+0x03F006:  a180        tmovs    r1, #0x80       ; FLD_TMR_WD_EN
+0x03F008:  038a        tbclrs   r2, r1          ; disable hardware WDT
+0x03F00A:  401a        tstorerb r2, [r3, #0]
+0x03F00C:  97fb 9911   tjl      0x3a232         ; PB5 power config
+0x03F010:  97fb 9968   tjl      0x3a2e4         ; PB5 LOW (~10 ms)
+0x03F014:  97fb 99a4   tjl      0x3a360         ; HW-SPI & EPD GPIO init
+0x03F018:  97fb 997a   tjl      0x3a310         ; dual RESET pulses
+0x03F01C:  97fe 9932   tjl      0x3d284         ; JD79668 profile-11 init (skips 0x3B2B4 BUSY gate)
+0x03F020:  a004        tmovs    r0, #0x04       ; PON
+0x03F022:  97fb 9f1d   tjl      0x3ae60         ; epd_write_cmd
+0x03F026:  a0c3        tmovs    r0, #0xc3
+0x03F028:  f200        tshftls  r0, r0, #8      ; 0xC300 = 49,920
+0x03F02A:  97fb 9d78   tjl      0x3ab1e         ; delay
+0x03F02E:  a012        tmovs    r0, #0x12       ; DRF
+0x03F030:  97fb 9f16   tjl      0x3ae60         ; epd_write_cmd
+0x03F034:  a000        tmovs    r0, #0x00
+0x03F036:  97fb 9f99   tjl      0x3af6c         ; epd_write_data
+0x03F03A:  a0c2        tmovs    r0, #0xc2
+0x03F03C:  f080        tshftls  r0, r0, #2      ; 0x0308 = GPIO_PD3
+0x03F03E:  97fb 98a5   tjl      0x3a18c         ; GPIO/LED call
+0x03F042:  87fe        tj.n     0x3f042         ; halt in place (no Deep Sleep 0x07)
+```
+
+**Superseded experimental trampoline (`patch_040000_trampoline.bin`):**
+```text
+0x040000:  tpush {lr}; tjl 0x20d44; tjl 0x3a232; tjl 0x3a2e4; tjl 0x3a360;
+           tjl 0x3a310; tjl 0x3b2b4 (BUSY); tjl 0x3d284; tjl 0x3b2b4;
+           tjl 0x3df4c; tjl 0x3b2b4; tjl 0x3de2c; tpop {pc}
+```
+
+> **Important caveats on the `0x03F000` probe:**
+> 1. This is a **blind forced-refresh probe**, not a gated end-to-end factory refresh: it intentionally skips `0x3B2B4` (the pre-SPI `BUSY_N` readiness wait).
+> 2. **Execution completion is not independently proven:** no post-flash readback SHA-256 or SRAM trace marker was captured, and the green LED (`PD3`) did not illuminate on its own during the run (it only lit momentarily when probing `BUSY_N` with the multimeter).
+
+### 5.4 Per-Board / Per-Panel Test Matrix
+
+| PCB | Flashed Firmware | Panel Tested | Supply | Observed Outcome |
+|---|---|---|---|---|
+| PCB #1 | Custom BLE diag (`ATC_Paper.bin`, `0x0D`/`0x4D`) | Panel #1 | CP2102 (`3.34 V`) | `0xCD` register parity verified; `BUSY_N` LOW → `0x1C` timeout at 20 s; `VDD_15V = 0.70 V` |
+| PCB #1 | `ATC_BLE_OEPL` (`hanshow_420q_full_1MiB.bin`) | Panel #1 | CP2102 (`3.34 V`) | No refresh; blind SPI temp readback returned `0x00` / `0xFF` |
+| PCB #1 | Untouched stock (`hanshow_factory_complete_1MiB.bin`) | Panel #1, Panel #2 | CP2102 (`3.34 V`) | Cold-boot park (`1.3 → 0 → 3.3 V`); `VDD_15V = 0.70 V`; no refresh (none expected on cold boot) |
+| PCB #1 | Stock + `0x025AFC → 0x03F000` blind probe | Panel #1, Panel #2 | CP2102 (`3.34 V`) & 2× AA (`2.90 V`) | No refresh; `VDD_15V = 0.70 V` (`3.34 V`) / `0.30 V` (`2.90 V`); `GDR = 0 V`; `VGH = 3.2 / 2.8 V`; `BUSY_N = 1.38 / 1.0 V`; trampoline completion unverified |
+| PCB #2 | **Untouched stock only** (never patched) | Panel #1, Panel #2 | CP2102 (`3.34 V`) | Cold-boot park (`3.3 V` on SPI pins); `VDD_15V = 0.70 V`; no refresh (none expected on cold boot) |
+
+---
+
+## 6. Static Cross-Firmware MMIO Audit (`420Q` vs `437Q` vs `ATC_BLE_OEPL`)
+
+Audited statically resolved 32-bit literal-pool references in `0x00800000..0x00800FFF` and analog-bus accesses (`0x008000B8`) across `hanshow_factory_complete_1MiB.bin` (420Q-N), `437qn/DumpTLSR825x.bin` & `tag-026255-eb6013-DumpTLSR825x.bin` (437Q-N), and `hanshow_420q_full_1MiB.bin` (`ATC_BLE_OEPL`):
+
+- `420Q-N` and `437Q-N` factory images share the same Hanshow codebase and identical Mode-1 cold-start table at `0x39A04` (`00 01 02 03 05 04 05 FF`).
+- **No additional MMIO or analog-bus addresses beyond standard Telink TLSR8258 registers** (`0x580..0x5B7` GPIO/mux, `0x08/0x09` SPI, `0x622..0x634` timer/WDT, `0xC00` DMA, `0x406/0xF15` RF, `0x90..0x9D` UART/PWM, and standard SDK `0x008000B8` pull/IE/sleep calls) were identified in the statically resolved access paths. *(Caveat: static literal-pool scanning cannot rule out dynamically computed register addresses or unmapped SiP hardware behavior.)*
+- Alternative factory init paths (Mode 0, Mode 2, `config[14] == 17/22`, other profile initializers) were reviewed; this tag's flash config has `config[14] = 4`, and `400BJ668` corresponds to JD79668 profile 11 (`0x3D284`).
+- **`PB5` on this board:** Driven active-LOW in shared Hanshow firmware (`0x3A232`/`0x3A2E4`). Because `VDDIO`/`VDD` (pins 15–16) are wired directly to `VBAT` on this PCB, `PB5` is either legacy/unused on the `HS9118` revision or controls an internal SiP passive/sleep path rather than switching `VDDIO`/`VDD`.
+
+---
+
+## 7. Next Steps & Safe Restore Procedure
+
+### 7.1 Recommended Minimal Isolation Sequence
+1. **Verify PCB #1 flash state & restore:** Read back sectors `0x025000`, `0x03F000`, and `0x040000` and compare SHA-256 against the factory backups in Section 5.2 before and after restoring.
+2. **If re-testing the `0x03F000` probe:** Add a verified SRAM execution marker (readable via `TLSR825xComFlasher_sram.py --halt`) before interpreting panel silence.
+3. **Isolate `VDD_15V` off-board:** Test one `AN0420A300-400BJ668-L04` panel on a pin-verified 24-pin EPD breakout implementing the JD79668AA application circuit (including external `VDD_15V` decoupling capacitor, booster passives, and `BS1 = GND`).
+   - **Safety:** Use a **3.3 V logic interface only** (do not connect 5 V GPIO directly). **Do not inject 1.5 V externally into `VDD_15V` (pin 18).**
+4. **Dynamic capture (when oscilloscope/logic analyzer is available):** Capture `VDD_15V`, `RST_N`, `BUSY_N`, `GDR`, and `VBAT` during reset/power-on to rule out transient brownout or short startup blips.
+
+### 7.2 PCB #1 SWire Restore Commands (With Readback Verification)
+
+From `TlsrComSwireWriter` (unlocks `SR1=0x2C` via blank sector `0x040000`, restores `0x025000` and `0x03F000`, and verifies `0x040000` remains erased `0xFF`):
 
 ```powershell
+# 1. Unlock lower flash protection (erases blank 0x040000 sector to all 0xFF)
 python .\TLSR825xComFlasher.py -p COM6 -b 400000 -c 24 -t 70 es 0x040000 0x1000
+
+# 2. Restore the two patched sectors from exact factory backups
 python .\TLSR825xComFlasher_transport.py -p COM6 -b 400000 -c 24 -t 70 --read-settle-ms 2 write 0x025000 .\orig_025000_backup.bin --limit 0x050000 --yes
 python .\TLSR825xComFlasher_transport.py -p COM6 -b 400000 -c 24 -t 70 --read-settle-ms 2 write 0x03F000 .\orig_03F000_zeros.bin --limit 0x050000 --yes
+
+# 3. Read back all three sectors and verify SHA-256 matches Section 5.2 before declaring PCB #1 restored
+python .\TLSR825xComFlasher.py -p COM6 -b 400000 -c 24 -t 70 rf 0x025000 0x1000 verify_025000.bin
+python .\TLSR825xComFlasher.py -p COM6 -b 400000 -c 24 -t 70 rf 0x03F000 0x1000 verify_03F000.bin
+python .\TLSR825xComFlasher.py -p COM6 -b 400000 -c 24 -t 70 rf 0x040000 0x1000 verify_040000.bin
+Get-FileHash verify_025000.bin, verify_03F000.bin, verify_040000.bin -Algorithm SHA256
 ```
