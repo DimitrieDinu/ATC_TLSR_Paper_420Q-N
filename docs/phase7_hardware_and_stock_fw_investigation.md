@@ -216,7 +216,7 @@ Audited statically resolved 32-bit literal-pool references in `0x00800000..0x008
 
 - `420Q-N` and `437Q-N` factory images share the same Hanshow codebase and identical Mode-1 cold-start table at `0x39A04` (`00 01 02 03 05 04 05 FF`).
 - **No additional MMIO or analog-bus addresses beyond standard Telink TLSR8258 registers** (`0x580..0x5B7` GPIO/mux, `0x08/0x09` SPI, `0x622..0x634` timer/WDT, `0xC00` DMA, `0x406/0xF15` RF, `0x90..0x9D` UART/PWM, and standard SDK `0x008000B8` pull/IE/sleep calls) were identified in the statically resolved access paths. *(Caveat: static literal-pool scanning cannot rule out dynamically computed register addresses or unmapped SiP hardware behavior.)*
-- Alternative factory init paths (Mode 0, Mode 2, `config[14] == 17/22`, other profile initializers) were reviewed; this tag's flash config has `config[14] = 4`, and `400BJ668` corresponds to JD79668 profile 11 (`0x3D284`).
+- Alternative factory init paths (Mode 0, Mode 2, `config[14] == 17/22`, other profile initializers) were reviewed and ruled out. *(Note on naming: an earlier flash-config inspection noted a flash field value of `4`, whereas the live runtime EPD struct at SRAM `0x00843C0E` populated by `0x3B340(0x23)` is confirmed to be **`0x0B` (11)** → `0x0003D285` = `0x3D284` JD79668, as captured in Section 5.5.)*
 - **`PB5` on this board:** Driven active-LOW in shared Hanshow firmware (`0x3A232`/`0x3A2E4`). Because `VDDIO`/`VDD` (pins 15–16) are wired directly to `VBAT` on this PCB, `PB5` is either legacy/unused on the `HS9118` revision or controls an internal SiP passive/sleep path rather than switching `VDDIO`/`VDD`.
 
 ---
